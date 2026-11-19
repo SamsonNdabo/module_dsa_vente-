@@ -6,6 +6,7 @@ use App\Models\AgentDsa;
 use App\Models\Campagne\CampagneAgent;
 use App\Models\Campagne\CampagneOperation;
 use App\Models\Utilisateur;
+use App\Models\Facture;
 use Illuminate\Support\Facades\Log;
 
 

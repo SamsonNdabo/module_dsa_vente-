@@ -8,6 +8,12 @@
 
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
     @vite(['resources/css/app.css', 'resources/js/app.js'])
+
+    {{-- ⚠️ IMPORTANT : masque les éléments x-cloak avant que Alpine ne soit prêt --}}
+    <style>
+        [x-cloak] { display: none !important; }
+    </style>
+
     @stack('styles')
 </head>
 <body class="min-h-screen bg-gray-50 font-sans antialiased">
@@ -39,6 +45,11 @@
     <script src="{{ asset('js/api.js') }}?v={{ time() }}"></script>
     <script src="{{ asset('js/utils.js') }}?v={{ time() }}"></script>
     <script src="{{ asset('js/auth.js') }}?v={{ time() }}"></script>
+
+    {{-- ═══════════════════════════════════════════════════ --}}
+    {{-- ALPINE.JS — OBLIGATOIRE pour les directives x-data --}}
+    {{-- ═══════════════════════════════════════════════════ --}}
+    <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.x.x/dist/cdn.min.js"></script>
 
     {{-- ═══════════════════════════════════════════════════ --}}
     {{-- SIDEBAR DYNAMIQUE : charger le rôle depuis le token --}}
@@ -86,7 +97,6 @@
                 }
 
                 // Autres rôles
-                // Dans le script sidebar, remplace ACCESS par :
                 const ACCESS = {
                     'administration': ['AUDITEUR', 'CHEF_OPERATIONS'],
                     'gestion':        ['CHEF_OPERATIONS', 'COMPTABLE_HOLDING'],

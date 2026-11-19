@@ -11,7 +11,7 @@ class CompteEpargne extends Model
 
     protected $table = 'comptes_epargne';
     protected $fillable = [
-        'numero_compte','client_id','produit_epargne_id','agent_dsa_id','succursale_id','devise_id',
+        'numero_compte','client_id','produit_epargne_id','agent_dsa_id','succursale_id','devise_id','demande_id',
         'solde','solde_bloque','statut','date_ouverture','date_cloture','date_derniere_operation','created_by',
     ];
     protected $casts = [
@@ -31,5 +31,9 @@ class CompteEpargne extends Model
     public function partenaire()
     {
         return $this->belongsTo(Partenaire::class, 'partenaire_id');
+    }
+    public function demande()
+    {
+        return $this->belongsTo(\App\Models\Kyc\Demande::class, 'demande_id');
     }
 }

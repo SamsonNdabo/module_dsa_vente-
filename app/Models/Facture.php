@@ -26,6 +26,13 @@ class Facture extends Model
         'PARTIELLE' => 'Partiellement payée',
         'PAYEE' =>'payee'
     ];
+    
+    public const STATUTS_LOGISTIQUES = [
+        'NON_CONCERNE',
+        'EN_ATTENTE_LIVRAISON',
+        'LIVREE',
+        'ECHEC_LIVRAISON',
+    ];
 
     const TYPES_FACTURE = [
         'VENTE' => 'Vente',
@@ -42,11 +49,13 @@ class Facture extends Model
         'devise_id',
         'date_facture',
         'statut',
+        'statut_logistique',
         'type_facture',
         'sous_total',
         'remise_globale',
         'type_remise',
         'total_remise',
+        'livraison_id',
         'total_ht',
         'taux_tva',
         'total_tva',
@@ -194,6 +203,21 @@ class Facture extends Model
     public function paiements()
     {
         return $this->hasMany(Paiement::class, 'facture_id');
+    }
+    public function livraison()
+    {
+        return $this->belongsTo(Livraison::class, 'livraison_id');
+    }
+
+    // Helpers
+    public function estEnAttenteLivraison(): bool
+    {
+        return $this->statut_logistique === 'EN_ATTENTE_LIVRAISON';
+    }
+
+    public function estLivree(): bool
+    {
+        return $this->statut_logistique === 'LIVREE';
     }
 
     /**

@@ -1,6 +1,6 @@
 <?php
 namespace App\Models\Kyc;
-
+use App\Models\Utilisateur;   // ⬅️ AJOUT
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 

@@ -16,7 +16,7 @@
             <div id="stat-mois" class="text-2xl font-bold text-gray-900">—</div>
         </div>
         <div class="bg-white rounded-xl shadow-sm border-l-4 border-amber-500 p-4">
-            <div class="text-xs text-gray-500 uppercase font-semibold">À activer (factures récentes)</div>
+            <div class="text-xs text-gray-500 uppercase font-semibold">En attente de preuve</div>
             <div id="stat-attente" class="text-2xl font-bold text-gray-900">—</div>
         </div>
     </div>
@@ -26,9 +26,14 @@
         <div class="flex flex-wrap items-center gap-3">
             <div class="relative flex-1 min-w-[200px]">
                 <i class="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 text-sm"></i>
-                <input type="text" id="search-input" placeholder="Rechercher (identifiant, référence)..."
+                <input type="text" id="search-input" placeholder="Rechercher (numéro, référence)..."
                        class="w-full pl-10 pr-4 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-indigo-500">
             </div>
+            <select id="filtre-statut" class="px-3 py-2 text-sm border border-gray-200 rounded-lg">
+                <option value="">Tous les statuts</option>
+                <option value="ACTIVE">Active</option>
+                <option value="DESACTIVE">Désactivée</option>
+            </select>
             <button id="btn-refresh" class="px-3 py-2 text-sm bg-gray-100 rounded-lg hover:bg-gray-200">
                 <i class="fas fa-sync-alt"></i>
             </button>
@@ -45,9 +50,9 @@
                 <thead class="bg-gray-50 border-b border-gray-200">
                     <tr class="text-left text-xs uppercase tracking-wider text-gray-600 font-bold">
                         <th class="px-4 py-3">Référence</th>
-                        <th class="px-4 py-3">Identifiant</th>
+                        <th class="px-4 py-3">Numéro</th>
                         <th class="px-4 py-3">Client</th>
-                        <th class="px-4 py-3">Agent</th>
+                        <th class="px-4 py-3">Statut</th>
                         <th class="px-4 py-3">Date</th>
                         <th class="px-4 py-3 text-center">Preuve</th>
                         <th class="px-4 py-3 text-right">Actions</th>
@@ -64,7 +69,7 @@
     </div>
 </div>
 
-{{-- MODAL — Activation SIM (une seule action) --}}
+{{-- MODAL — Activer une SIM (preuve + activation en une fois) --}}
 <div id="sim-modal" class="hidden fixed inset-0 z-[9999] bg-black/50 flex items-center justify-center p-4 overflow-y-auto">
     <div class="bg-white rounded-xl shadow-2xl max-w-lg w-full my-8">
 
@@ -86,34 +91,35 @@
 
         <form id="sim-form" class="p-5 space-y-4" enctype="multipart/form-data">
 
-            {{-- Client (optionnel : si facture_id fourni, auto-déduit) --}}
             <div>
                 <label class="block text-sm font-semibold text-gray-700 mb-1">Client *</label>
-                <select id="sim-client" required
-                        class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg select2">
+                <select id="sim-client" required class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg">
                     <option value="">— Choisir un client —</option>
                 </select>
             </div>
 
-            {{-- Produit SIM --}}
             <div>
                 <label class="block text-sm font-semibold text-gray-700 mb-1">Produit SIM *</label>
-                <select id="sim-produit" required
-                        class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg">
+                <select id="sim-produit" required class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg">
                     <option value="">— Choisir un produit —</option>
                 </select>
             </div>
 
-            {{-- Identifiant --}}
             <div>
-                <label class="block text-sm font-semibold text-gray-700 mb-1">Numéro SIM / ICCID *</label>
-                <input type="text" id="sim-identifiant" required maxlength="50"
-                       placeholder="Ex: 89237012345678901234"
+                <label class="block text-sm font-semibold text-gray-700 mb-1">Numéro de téléphone *</label>
+                <input type="tel" id="sim-numero" required maxlength="20"
+                       placeholder="Ex: +243810000000"
                        class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-indigo-500">
-                <p class="text-xs text-gray-500 mt-1">Le numéro imprimé sur la carte SIM ou la puce.</p>
+                <p class="text-xs text-gray-500 mt-1">Format international recommandé (+243...).</p>
             </div>
 
-            {{-- Preuve --}}
+            <div>
+                <label class="block text-sm font-semibold text-gray-700 mb-1">Date d'activation *</label>
+                <input type="date" id="sim-date" required
+                       value="{{ now()->toDateString() }}" max="{{ now()->toDateString() }}"
+                       class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-indigo-500">
+            </div>
+
             <div>
                 <label class="block text-sm font-semibold text-gray-700 mb-1">
                     📷 Photo du fichier opérateur *
@@ -123,7 +129,6 @@
                 <p class="text-xs text-gray-500 mt-1">JPG, PNG ou PDF. Max 10 Mo.</p>
             </div>
 
-            {{-- Notes --}}
             <div>
                 <label class="block text-sm font-semibold text-gray-700 mb-1">Notes (optionnel)</label>
                 <textarea id="sim-notes" rows="2" maxlength="1000"

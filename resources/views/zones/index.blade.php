@@ -86,13 +86,26 @@
                     <input type="text" id="region"
                            class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-indigo-500">
                 </div>
+                
                 <div>
-                    <label class="block text-sm font-semibold text-gray-700 mb-1">Superviseur</label>
+                    <label class="block text-sm font-semibold text-gray-700 mb-1">
+                        Superviseur *
+                    </label>
+
                     <select id="superviseur_id"
+                            required
                             class="w-full px-3 py-2 text-sm border border-gray-200 rounded-lg focus:outline-none focus:border-indigo-500">
-                        <option value="">— Aucun —</option>
+
+                        <option value="">— Sélectionner un superviseur —</option>
+
                     </select>
+
+                    <p class="text-xs text-gray-500 mt-1">
+                        La succursale de la zone sera automatiquement déterminée
+                        à partir de celle du superviseur sélectionné.
+                    </p>
                 </div>
+
                 <div>
                     <label class="block text-sm font-semibold text-gray-700 mb-1">Rayon (km)</label>
                     <input type="number" step="0.01" id="rayon_km"

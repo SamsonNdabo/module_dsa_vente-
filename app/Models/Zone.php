@@ -8,10 +8,12 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use App\Models\Campagne\Campagne;
+use Illuminate\Database\Eloquent\Builder;
+use App\Traits\HasVisibilityScope;
 
 class Zone extends Model
 {
-    use HasFactory;
+    use HasFactory,HasVisibilityScope;
 
     protected $table = 'zones';
 
@@ -21,6 +23,7 @@ class Zone extends Model
         'region',
         'ville',
         'superviseur_id',
+        'succursale_id',
         'coordonnees_centre',
         'rayon_km',
         'actif',
@@ -54,6 +57,11 @@ class Zone extends Model
         return $this->belongsToMany(Campagne::class, 'campagne_zones', 'id_zone', 'id_campagne')
             ->withTimestamps();
     }
+    
+    public function succursale(): BelongsTo
+    {
+        return $this->belongsTo(Succursale::class, 'succursale_id');
+    }
 
     /* ============================================================
        SCOPES
@@ -73,4 +81,5 @@ class Zone extends Model
               ->orWhere('ville', 'like', "%{$search}%");
         });
     }
+
 }

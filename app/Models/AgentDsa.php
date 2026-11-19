@@ -6,6 +6,7 @@ use App\Enums\AgentStatut;
 use App\Models\Agent\AgentAffectation;
 use App\Models\Agent\AgentStatutHistorique;
 use App\Models\Campagne\CampagneAgent;
+use Illuminate\Database\Eloquent\Builder; 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;

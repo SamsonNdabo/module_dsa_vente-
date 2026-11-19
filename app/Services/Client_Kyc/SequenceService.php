@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Services;
+namespace App\Services\Client_Kyc;
 
 use App\Models\Sequence;
 use Illuminate\Support\Facades\DB;

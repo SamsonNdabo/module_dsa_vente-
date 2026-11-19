@@ -17,181 +17,94 @@ class AgentDsaService
 {
     /**
      * Crée un agent DSA + son compte POS (TOUJOURS).
-     * Les données personnelles vont dans Utilisateur, les données métier dans AgentDsa.
+     *
+     * Étape 2 :
+     *  - zone obligatoire (active, avec succursale) ;
+     *  - la succursale du compte POS est celle de la zone (jamais saisie) ;
+     *  - le superviseur de l'agent est celui de la zone ;
+     *  - mot de passe saisi par l'admin.
+     *
+     * @return array{agent: AgentDsa}
      */
     public function creer(array $d, Utilisateur $auteur): array
     {
         return DB::transaction(function () use ($d, $auteur) {
-            $zone = Zone::find($d['zone_id']);
-            if (! $zone) {
-                throw ValidationException::withMessages([
-                    'zone_id' => 'La zone sélectionnée est introuvable.',
-                ]);
-            }
+            $zone = $this->zoneAffectable((int) ($d['zone_id'] ?? 0));
 
-            // 1) Créer l'utilisateur POS (données personnelles)
+            // Succursale de la zone → compte POS de l'agent.
+            $d['succursale_id'] = $zone->succursale_id;
+
             $user = $this->creerUtilisateurPos($d, $auteur);
 
-            // 2) Créer l'agent DSA (données métier uniquement)
             $agent = AgentDsa::create([
-                'code'                   => 'TMP-' . Str::uuid(),
-                'utilisateur_id'         => $user->id,
-                'zone_id'                => $zone->id,
-                'superviseur_id'         => $zone->superviseur_id,
-                'date_embauche'          => $d['date_embauche'],
-                'date_resiliation'       => null,
-                'statut'                 => AgentStatut::ACTIF,
-                'objectifs'              => $d['objectifs'] ?? null,
-                'piece_identite_type'    => $d['piece_identite_type'],
-                'piece_identite_numero'  => $d['piece_identite_numero'],
+                'code' => 'TMP-'.Str::uuid(),
+                'utilisateur_id' => $user->id,
+                'zone_id' => $zone->id,
+                'superviseur_id' => $zone->superviseur_id,
+                'prenom' => $d['prenom'],
+                'nom' => $d['nom'],
+                'sexe' => $d['sexe'],
+                'telephone' => $d['telephone'] ?? null,
+                'adresse' => $d['adresse'] ?? null,
+                'province' => $d['province'],
+                'ville' => $d['ville'],
+                'commune' => $d['commune'] ?? null,
+                'photo_path' => $d['photo_path'] ?? null,
+                'piece_identite_type' => $d['piece_identite_type'],
+                'piece_identite_numero' => $d['piece_identite_numero'],
                 'piece_identite_fichier' => $d['piece_identite_fichier'] ?? null,
-                'created_by'             => $auteur->id,
+                'date_embauche' => $d['date_embauche'],
+                'date_resiliation' => null,
+                'statut' => AgentStatut::ACTIF,
+                'objectifs' => $d['objectifs'] ?? null,
+                'created_by' => $auteur->id,
             ]);
 
             $agent->update(['code' => sprintf('AGT-%05d', $agent->id)]);
 
-            // Historique statut
             $agent->statutHistoriques()->create([
-                'ancien_statut'  => null,
+                'ancien_statut' => null,
                 'nouveau_statut' => AgentStatut::ACTIF->value,
-                'motif'          => 'Création',
-                'effectue_par'   => $auteur->id,
+                'motif' => 'Création',
+                'effectue_par' => $auteur->id,
             ]);
 
+            $agent->affectations()->create([
+                'zone_id' => $zone->id,
+                'superviseur_id' => $zone->superviseur_id,
+                'date_debut' => now(),
+                'effectue_par' => $auteur->id,
+            ]);
 
             $auteur->logAudit('DSA_AGENT_CREE', null, [
-                'agent_id'       => $agent->id,
-                'code'           => $agent->code,
+                'agent_id' => $agent->id,
+                'code' => $agent->code,
                 'utilisateur_id' => $user->id,
-                'zone_id'        => $zone->id,
+                'zone_id' => $zone->id,
+                'succursale_id' => $zone->succursale_id,
             ]);
 
-            return [
-                'agent' => $agent->fresh(['utilisateur', 'zone']),
-            ];
+            return ['agent' => $agent->fresh(['utilisateur', 'zone'])];
         });
     }
 
-    /**
-     * Crée l'utilisateur POS de l'agent (toujours).
-     * ⚠️ TOUTES les données personnelles vont ici (prenom, nom, sexe, province, ville, etc.).
-     *    Aucune duplication dans AgentDsa.
-     */
-    private function creerUtilisateurPos(array $d, Utilisateur $auteur): Utilisateur
-    {
-        $role = Role::where('code', 'AGENT_DSA')->first();
-        if (! $role) {
-            throw ValidationException::withMessages([
-                'role' => 'Le rôle AGENT_DSA n\'existe pas. Créez-le d\'abord.',
-            ]);
-        }
-
-        // nom_utilisateur : saisi ou auto-généré
-        $nomUtilisateur = $d['nom_utilisateur'] ?? null;
-        if (! $nomUtilisateur) {
-            $baseNom = strtolower($d['prenom'] . '.' . $d['nom']);
-            $baseNom = preg_replace('/[^a-z0-9.]/', '', $baseNom);
-            $nomUtilisateur = $baseNom;
-            $i = 1;
-            while (Utilisateur::where('nom_utilisateur', $nomUtilisateur)->exists()) {
-                $nomUtilisateur = $baseNom . $i++;
-            }
-        }
-
-        // matricule unique
-        $matricule = 'AGT-DSA-' . strtoupper(substr(uniqid(), -6));
-
-        // ⚠️ Données personnelles stockées UNIQUEMENT dans Utilisateur
-        //    (prenom + nom → nom_complet, province/ville/commune/sexe → préférences JSON
-        //     ou colonnes dédiées si vous les ajoutez à `utilisateurs`)
-        $preferences = array_filter([
-            'sexe'     => $d['sexe'] ?? null,
-            'adresse'  => $d['adresse'] ?? null,
-            'province' => $d['province'] ?? null,
-            'ville'    => $d['ville'] ?? null,
-            'commune'  => $d['commune'] ?? null,
-            'photo'    => $d['photo_path'] ?? null,
-        ], fn ($v) => $v !== null);
-
-        $user = Utilisateur::create([
-            'role_id'             => $role->id,
-            'succursale_id'       => null,
-            'matricule'           => $matricule,
-            'nom_complet'         => trim($d['prenom'] . ' ' . $d['nom']),
-            'email'               => $d['email'],
-            'telephone'           => $d['telephone'] ?? null,
-            'nom_utilisateur'     => $nomUtilisateur,
-            'password_hash'       => Hash::make($d['mot_de_passe']),
-            'statut'              => AgentStatut::ACTIF->value,
-            'date_expiration_mdp' => now()->addMonths(3),
-            'preferences'         => $preferences ?: null,
-            'photo_profil'        => $d['photo_path'] ?? null,
-        ]);
-
-        $auteur->logAudit('POS_UTILISATEUR_CREE', null, [
-            'utilisateur_id' => $user->id,
-            'email'          => $d['email'],
-            'role'           => 'AGENT_DSA',
-            'source'         => 'creation_agent_dsa',
-        ]);
-
-        return $user;
-    }
-
-    /**
-     * Modification du profil (hors statut et affectation).
-     * Met à jour les données métier dans AgentDsa et les données personnelles dans Utilisateur.
-     */
+    /** Modification du profil (hors statut, zone et superviseur : ils ont leurs propres méthodes). */
     public function modifier(AgentDsa $agent, array $d, Utilisateur $auteur): AgentDsa
     {
         return DB::transaction(function () use ($agent, $d, $auteur) {
-            // Champs métier autorisés dans AgentDsa
-            $champsAgent = collect($d)->only([
-                'objectifs',
-                'piece_identite_type',
-                'piece_identite_numero',
-                'piece_identite_fichier',
-                'date_embauche',
-            ])->all();
+            $avant = $agent->only(array_keys($d));
 
-            $avant = $agent->only(array_keys($champsAgent));
-            $agent->update($champsAgent);
+            $agent->update(collect($d)->except(['email', 'zone_id', 'superviseur_id', 'succursale_id', 'statut'])->all());
 
-            // Champs personnels → Utilisateur uniquement (PAS de doublon)
             if ($agent->utilisateur) {
-                $user = $agent->utilisateur;
-
-                $personnels = [];
-                if (isset($d['prenom'], $d['nom'])) {
-                    $personnels['nom_complet'] = trim($d['prenom'] . ' ' . $d['nom']);
-                }
-                if (isset($d['email']))     { $personnels['email']     = $d['email']; }
-                if (isset($d['telephone'])) { $personnels['telephone'] = $d['telephone']; }
-                if (isset($d['photo_path'])){ $personnels['photo_profil'] = $d['photo_path']; }
-
-                if ($personnels) {
-                    $user->fill($personnels);
-                }
-
-                // Le reste (sexe, adresse, province…) → preferences
-                $prefs = array_filter([
-                    'sexe'     => $d['sexe']     ?? null,
-                    'adresse'  => $d['adresse']  ?? null,
-                    'province' => $d['province'] ?? null,
-                    'ville'    => $d['ville']    ?? null,
-                    'commune'  => $d['commune']  ?? null,
-                ], fn ($v) => $v !== null);
-
-                if ($prefs) {
-                    $user->preferences = array_merge($user->preferences ?? [], $prefs);
-                }
-
-                if ($personnels || $prefs) {
-                    $user->save();
-                }
+                $agent->utilisateur->fill(array_filter([
+                    'nom_complet' => $agent->nom_complet,
+                    'email' => $d['email'] ?? null,
+                    'telephone' => $d['telephone'] ?? null,
+                ]))->save();
             }
 
-            $auteur->logAudit('DSA_AGENT_MODIFIE', $avant, $champsAgent);
+            $auteur->logAudit('DSA_AGENT_MODIFIE', $avant, $d);
 
             return $agent->fresh(['utilisateur', 'zone']);
         });
@@ -215,18 +128,21 @@ class AgentDsaService
             $ancien = $agent->statut;
 
             $agent->update([
-                'statut'           => $cible,
-                'date_resiliation' => $cible === AgentStatut::RESILIE
-                    ? now()->toDateString()
-                    : $agent->date_resiliation,
+                'statut' => $cible,
+                'date_resiliation' => $cible === AgentStatut::RESILIE ? now()->toDateString() : $agent->date_resiliation,
             ]);
 
             $agent->statutHistoriques()->create([
-                'ancien_statut'  => $ancien->value,
+                'ancien_statut' => $ancien->value,
                 'nouveau_statut' => $cible->value,
-                'motif'          => $motif,
-                'effectue_par'   => $auteur->id,
+                'motif' => $motif,
+                'effectue_par' => $auteur->id,
             ]);
+
+            // Résiliation : l'affectation en cours est clôturée (l'historique reste).
+            if ($cible === AgentStatut::RESILIE) {
+                $agent->affectations()->whereNull('date_fin')->update(['date_fin' => now()]);
+            }
 
             if ($agent->utilisateur) {
                 $user = $agent->utilisateur;
@@ -234,48 +150,158 @@ class AgentDsaService
 
                 if ($cible !== AgentStatut::ACTIF) {
                     $user->revokeAllTokens();
-                    Cache::forget('user-is-online-' . $user->id);
+                    Cache::forget('user-is-online-'.$user->id);
                 }
             }
 
             $auteur->logAudit('DSA_AGENT_STATUT', ['statut' => $ancien->value], [
                 'agent_id' => $agent->id,
-                'statut'   => $cible->value,
-                'motif'    => $motif,
+                'statut' => $cible->value,
+                'motif' => $motif,
             ]);
 
             return $agent->fresh(['utilisateur', 'zone']);
         });
     }
 
+    /**
+     * Change l'agent de zone : superviseur = celui de la nouvelle zone, et la succursale du compte POS
+     * devient celle de la nouvelle zone.
+     */
     public function affecter(AgentDsa $agent, int $zoneId, Utilisateur $auteur): AgentDsa
     {
         return DB::transaction(function () use ($agent, $zoneId, $auteur) {
-            $zone = Zone::findOrFail($zoneId);
+            $agent = AgentDsa::lockForUpdate()->findOrFail($agent->id);
 
-            // Clôturer l'affectation en cours
+            if ($agent->statut === AgentStatut::RESILIE) {
+                throw ValidationException::withMessages(['statut' => 'Un agent résilié ne peut plus être affecté.']);
+            }
+
+            $zone = $this->zoneAffectable($zoneId);
+
+            if ((int) $agent->zone_id === (int) $zone->id) {
+                throw ValidationException::withMessages(['zone_id' => 'Cet agent est déjà affecté à cette zone.']);
+            }
+
             $agent->affectations()->whereNull('date_fin')->update(['date_fin' => now()]);
 
-            // ⚠️ superviseur déduit de la zone (pas dupliqué ailleurs)
             $agent->update([
-                'zone_id'        => $zone->id,
+                'zone_id' => $zone->id,
                 'superviseur_id' => $zone->superviseur_id,
             ]);
 
+            // Succursale du compte POS = succursale de la zone.
+            if ($agent->utilisateur) {
+                $agent->utilisateur->update(['succursale_id' => $zone->succursale_id]);
+            }
+
             $agent->affectations()->create([
-                'zone_id'        => $zone->id,
+                'zone_id' => $zone->id,
                 'superviseur_id' => $zone->superviseur_id,
-                'date_debut'     => now(),
-                'effectue_par'   => $auteur->id,
+                'date_debut' => now(),
+                'effectue_par' => $auteur->id,
             ]);
 
             $auteur->logAudit('DSA_AGENT_AFFECTE', null, [
-                'agent_id'       => $agent->id,
-                'zone_id'        => $zone->id,
+                'agent_id' => $agent->id,
+                'zone_id' => $zone->id,
                 'superviseur_id' => $zone->superviseur_id,
+                'succursale_id' => $zone->succursale_id,
             ]);
 
             return $agent->fresh(['utilisateur', 'zone']);
         });
+    }
+
+    /* ═══════════════════════════════════════════════════════════
+       INTERNE
+       ═══════════════════════════════════════════════════════════ */
+
+    /** Zone où l'on peut affecter un agent : existante, active, avec superviseur et succursale. */
+    private function zoneAffectable(int $zoneId): Zone
+    {
+        $zone = Zone::find($zoneId);
+
+        if (! $zone) {
+            throw ValidationException::withMessages(['zone_id' => 'La zone sélectionnée est introuvable.']);
+        }
+
+        if (! $zone->actif) {
+            throw ValidationException::withMessages(['zone_id' => "La zone « {$zone->nom} » est inactive."]);
+        }
+
+        if (! $zone->superviseur_id) {
+            throw ValidationException::withMessages(['zone_id' => "La zone « {$zone->nom} » n'a pas de superviseur."]);
+        }
+
+        if (! $zone->succursale_id) {
+            throw ValidationException::withMessages([
+                'zone_id' => "La zone « {$zone->nom} » n'a pas de succursale : réenregistrez la zone pour reprendre celle de son superviseur.",
+            ]);
+        }
+
+        return $zone;
+    }
+
+    /**
+     * Crée l'utilisateur POS de l'agent (toujours). Mot de passe SAISI par l'admin.
+     * La succursale (déjà fixée par la zone) est reprise telle quelle.
+     */
+    private function creerUtilisateurPos(array $d, Utilisateur $auteur): Utilisateur
+    {
+        $role = Role::where('code', 'AGENT_DSA')->first();
+
+        if (! $role) {
+            throw ValidationException::withMessages([
+                'role' => "Le rôle AGENT_DSA n'existe pas. Créez-le d'abord.",
+            ]);
+        }
+
+        $user = Utilisateur::create([
+            'role_id' => $role->id,
+            'succursale_id' => $d['succursale_id'],
+            'matricule' => $this->matriculeUnique(),
+            'nom_complet' => trim($d['prenom'].' '.$d['nom']),
+            'email' => $d['email'],
+            'telephone' => $d['telephone'] ?? null,
+            'nom_utilisateur' => $d['nom_utilisateur'] ?? $this->nomUtilisateurUnique($d['prenom'], $d['nom']),
+            'password_hash' => Hash::make($d['mot_de_passe']),
+            'statut' => AgentStatut::ACTIF->value,
+            'date_expiration_mdp' => now()->addMonths(3),
+        ]);
+
+        $auteur->logAudit('POS_UTILISATEUR_CREE', null, [
+            'utilisateur_id' => $user->id,
+            'email' => $d['email'],
+            'role' => 'AGENT_DSA',
+            'succursale_id' => $d['succursale_id'],
+            'source' => 'creation_agent_dsa',
+        ]);
+
+        return $user;
+    }
+
+    private function matriculeUnique(): string
+    {
+        do {
+            $matricule = 'AGT-DSA-'.strtoupper(Str::random(6));
+        } while (Utilisateur::withTrashed()->where('matricule', $matricule)->exists());
+
+        return $matricule;
+    }
+
+    private function nomUtilisateurUnique(string $prenom, string $nom): string
+    {
+        $base = Str::of($prenom.'.'.$nom)->ascii()->lower()->replaceMatches('/[^a-z0-9.]/', '')->toString();
+        $base = $base !== '' ? $base : 'agent';
+
+        $nomUtilisateur = $base;
+        $i = 1;
+
+        while (Utilisateur::withTrashed()->where('nom_utilisateur', $nomUtilisateur)->exists()) {
+            $nomUtilisateur = $base.$i++;
+        }
+
+        return $nomUtilisateur;
     }
 }

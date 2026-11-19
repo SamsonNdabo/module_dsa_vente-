@@ -300,4 +300,25 @@ class PartenaireController extends Controller
             return back()->withErrors(['error' => $e->getMessage()]);
         }
     }
+
+     /**
+     * GET /api/dsa/partenaires/options
+     */
+    public function options(Request $request)
+    {
+        $this->exiger($request, 'dsa.partenaires.gerer');
+
+        return response()->json([
+            'success' => true,
+            'data'    => Partenaire::where('actif', true)
+                ->orderBy('nom')
+                ->select('id', 'code', 'nom', 'type')
+                ->get(),
+        ]);
+    }
+
+    private function exiger(Request $request, string $permission): void
+    {
+        abort_unless($request->user()?->hasPermission($permission), 403, 'Action non autorisée');
+    }
 }

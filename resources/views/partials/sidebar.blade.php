@@ -126,12 +126,12 @@
             </a>
 
             {{-- Pilotage commercial --}}
-            <!-- <a href="{{ url('/campagnes') }}"
+            <a href="{{ url('/livraisons') }}"
                class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
                       {{ request()->is('campagnes*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
                 <i class="fas fa-bullhorn w-5 text-center"></i>
-                <span>Campagnes</span>
-            </a> -->
+                <span>Livraisons</span>
+            </a>
             <!-- <a href="{{ url('/objectifs') }}"
                class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
                       {{ request()->is('objectifs*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">

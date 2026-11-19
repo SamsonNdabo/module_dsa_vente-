@@ -2,7 +2,7 @@
 
 namespace App\Services\Client_Kyc;
 
-use App\Models\Agent\AgentDsa;
+use App\Models\AgentDsa;   // ✅ correct
 use App\Models\Client;
 use App\Models\Utilisateur;
 use App\Services\Campagne\CampagneOperationTracker;

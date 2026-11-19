@@ -1,6 +1,13 @@
 <?php
 
 namespace App\Models\Kyc;
+
+use App\Models\Client;              // ⬅️ AJOUT
+use App\Models\AgentDsa;            // ⬅️ AJOUT
+use App\Models\Partenaire\Partenaire; // ⬅️ AJOUT (si pas déjà)
+use App\Models\ProduitDsa;          // ⬅️ AJOUT (si pas déjà)
+use App\Models\Utilisateur;
+use App\Models\CompteEpargne;  
 use App\Models\Concerns\PerimetreAgent;
 use App\Services\StatutCatalogue;
 use Illuminate\Database\Eloquent\Model;
@@ -69,9 +76,10 @@ class Demande extends Model
         return $this->hasOne(KycDossier::class);
     }
 
+    
     public function compte(): HasOne
     {
-        return $this->hasOne(CompteDsa::class);
+        return $this->hasOne(CompteEpargne::class, 'demande_id');
     }
 
     public function decideur(): BelongsTo

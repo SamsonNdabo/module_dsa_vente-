@@ -12,6 +12,7 @@ use App\Models\Caisses;
 use App\Models\Paiement;
 use App\Models\MouvementStock;
 use App\Services\ImeiService;
+use App\Services\KelPayService;
 use App\Services\EcritureService;
 use App\Services\RemiseService;
 use App\Services\Campagne\CampagneOperationTracker;   // ← AJOUT
@@ -865,7 +866,7 @@ class POSService
      * FINALISER PAIEMENT MOBILE MONEY
      * ================================================================
      */
-   pprotected function finaliserPaiementMobileMoney(
+   protected function finaliserPaiementMobileMoney(
         Facture $facture,
         array $response,
         string $transactionId,

@@ -12,7 +12,7 @@ use App\Http\Controllers\Utilisateur\UtilisateurController;
 
 use App\Http\Controllers\Partenaire\PartenaireController;
 use App\Http\Controllers\Campagne\CampagneController;
-use App\Http\Controllers\Zone\ZoneController;
+use App\Http\Controllers\dsa\ZoneController;
 use App\Http\Controllers\Produit\ProduitController;
 use App\Http\Controllers\Produit\ProduitEpargneController;
 // use App\Http\Controllers\Dsa\ZoneController;
@@ -25,8 +25,9 @@ use App\Http\Controllers\Dsa\ConsentementController;
 use App\Http\Controllers\Dsa\KycController;
 use App\Http\Controllers\Dsa\DemandeController;
 use App\Http\Controllers\Dsa\SouscriptionController;
-use App\Http\Controllers\Dsa\ProduitEpargneController;
+// use App\Http\Controllers\Dsa\ProduitEpargneController;
 use App\Http\Controllers\Dsa\ActivationSimController;
+use App\Http\Controllers\Dsa\LivraisonDsaController;
 
 // ============================================================
 // ROUTE DE TEST
@@ -105,23 +106,23 @@ Route::middleware('auth:sanctum')->prefix('succursales')->group(function () {
 // ============================================================
 // AGENTS DSA
 // ============================================================
-// Route::middleware('auth:sanctum')->prefix('dsa/agents')->group(function () {
-//     Route::get('/',           [AgentDsaController::class, 'index']);
-//     Route::post('/',          [AgentDsaController::class, 'store']);
-//     Route::get('/options',    [AgentDsaController::class, 'options']);  // AVANT /{id}
-//     Route::get('/{id}',       [AgentDsaController::class, 'show'])->whereNumber('id');
-//     Route::put('/{id}',       [AgentDsaController::class, 'update'])->whereNumber('id');
-//     Route::delete('/{id}',    [AgentDsaController::class, 'destroy'])->whereNumber('id');
-//     Route::post('/{id}/statut',     [AgentDsaController::class, 'changerStatut'])->whereNumber('id');
-//     Route::put('/{id}/affectation', [AgentDsaController::class, 'affecter'])->whereNumber('id');
-// });
+Route::middleware('auth:sanctum')->prefix('dsa/agents')->group(function () {
+    Route::get('/',           [AgentDsaController::class, 'index']);
+    Route::post('/',          [AgentDsaController::class, 'store']);
+    Route::get('/options',    [AgentDsaController::class, 'options']);  // AVANT /{id}
+    Route::get('/{id}',       [AgentDsaController::class, 'show'])->whereNumber('id');
+    Route::put('/{id}',       [AgentDsaController::class, 'update'])->whereNumber('id');
+    Route::delete('/{id}',    [AgentDsaController::class, 'destroy'])->whereNumber('id');
+    Route::post('/{id}/statut',     [AgentDsaController::class, 'changerStatut'])->whereNumber('id');
+    Route::put('/{id}/affectation', [AgentDsaController::class, 'affecter'])->whereNumber('id');
+});
 // ============================================================
 // AFFECTATIONS AGENTS
 // ============================================================
-Route::middleware('auth:sanctum')->prefix('dsa/agents')->group(function () {
-    Route::get('/{agentId}/affectations',  [AgentAffectationController::class, 'index'])->whereNumber('agentId');
-    Route::post('/{agentId}/affectations', [AgentAffectationController::class, 'store'])->whereNumber('agentId');
-});
+// Route::middleware('auth:sanctum')->prefix('dsa/agents')->group(function () {
+//     Route::get('/{agentId}/affectations',  [AgentAffectationController::class, 'index'])->whereNumber('agentId');
+//     Route::post('/{agentId}/affectations', [AgentAffectationController::class, 'store'])->whereNumber('agentId');
+// });
 
 // ============================================================
 // CONSENTEMENTS
@@ -145,13 +146,13 @@ Route::middleware('auth:sanctum')->prefix('devises')->group(function () {
 // ============================================================
 Route::middleware('auth:sanctum')->prefix('dsa')->group(function () {
     Route::get('regles-kyc',      [RegleKycPartenaireController::class, 'index']);
-    Route::get('/produits-epargne', [ProduitEpargneController::class, 'index']);
-    Route::get('/souscriptions/produits', [SouscriptionController::class, 'produits']);
-    Route::get('/clients/{clientId}/souscriptions-eligibles', [SouscriptionController::class, 'eligibles']);
-    Route::post('/souscriptions/{id}/finaliser', [SouscriptionController::class, 'finaliser']);
+    // Route::get('/produits-epargne', [ProduitEpargneController::class, 'index']);
+    // Route::get('/souscriptions/produits', [SouscriptionController::class, 'produits']);
+    // Route::get('/clients/{clientId}/souscriptions-eligibles', [SouscriptionController::class, 'eligibles']);
+    // Route::post('/souscriptions/{id}/finaliser', [SouscriptionController::class, 'finaliser']);
     Route::post('regles-kyc',     [RegleKycPartenaireController::class, 'store']);
     Route::put('regles-kyc/{id}', [RegleKycPartenaireController::class, 'update']);
-    Route::post('/souscriptions', [SouscriptionController::class, 'store']);
+    // Route::post('/souscriptions', [SouscriptionController::class, 'store']);
     
 });
 
@@ -193,14 +194,42 @@ Route::middleware('auth:sanctum')->prefix('dsa/demandes')->group(function () {
 });
 
 // ═══ Activations SIM ═══
+// ═══ Activations SIM ═══
 Route::middleware('auth:sanctum')->prefix('dsa/activations-sim')->group(function () {
-    Route::get('/', [ActivationSimController::class, 'index']);
-    Route::post('/', [ActivationSimController::class, 'store']);
-    Route::get('/{id}', [ActivationSimController::class, 'show']);
-    Route::get('/{id}/preuve', [ActivationSimController::class, 'telechargerPreuve']);
-    Route::delete('/{id}', [ActivationSimController::class, 'destroy']);
+    Route::get('/',     [ActivationSimController::class, 'index']);
+    Route::get('/stats',[ActivationSimController::class, 'stats']);
+    Route::get('cartes-a-renseigner/{facture_id}',  [ActivationSimController::class, 'cartesARenseigner'])
+        ->whereNumber('facture_id');        // NOUVEAU (stats serveur)
+    Route::post('/',    [ActivationSimController::class, 'store']);        // enregistrement simple (sans preuve)
+    Route::post('/activer', [ActivationSimController::class, 'activer']);  // activation AVEC preuve
+
+    Route::get('/{id}',           [ActivationSimController::class, 'show'])->whereNumber('id');
+    Route::post('/{id}/statut',   [ActivationSimController::class, 'changerStatut'])->whereNumber('id');
+    Route::post('/{id}/preuve',   [ActivationSimController::class, 'joindrePreuve'])->whereNumber('id');
+    Route::get('/{id}/preuve',    [ActivationSimController::class, 'telechargerPreuve'])->whereNumber('id');
+    Route::delete('/{id}',        [ActivationSimController::class, 'destroy'])->whereNumber('id');
+    Route::post('renseigner/{facture_id}',          [ActivationSimController::class, 'renseignerCartes'])
+        ->whereNumber('facture_id');
+});
+Route::middleware('auth:sanctum')->prefix('dsa')->group(function () {
+    Route::get('souscriptions/produits', [SouscriptionController::class, 'produits']);
+    Route::get('souscriptions/produits/{produitId}/imeis-disponibles', [SouscriptionController::class, 'imeisDisponibles']);
+    Route::post('souscriptions', [SouscriptionController::class, 'store']);
+    Route::post('souscriptions/{id}/finaliser', [SouscriptionController::class, 'finaliser']);
+    Route::get('clients/{clientId}/souscriptions-eligibles', [SouscriptionController::class, 'eligibles']);
+
 });
 
+Route::middleware('auth:sanctum')->prefix('dsa/livraisons')->group(function () {
+    Route::get('/',           [LivraisonDsaController::class, 'index']);
+    Route::get('/{id}',       [LivraisonDsaController::class, 'show'])->whereNumber('id');
+    Route::post('/{id}/livrer', [LivraisonDsaController::class, 'livrer'])->whereNumber('id');
+    Route::get('/{id}/preuves/{index}', [LivraisonDsaController::class, 'telechargerPreuve'])
+        ->whereNumber('id')->whereNumber('index');
+});
+
+Route::middleware('auth:sanctum')->get(
+    '/dsa/factures/{id}/livraison',[LivraisonDsaController::class, 'pourFacture'])->whereNumber('id');
 
 
 
@@ -309,28 +338,33 @@ Route::prefix('pieces-jointes')->name('pieces-jointes.')->group(function () {
 // ============================================================
 // PARTENAIRES
 // ============================================================
-Route::middleware('auth:sanctum')->prefix('partenaires')->name('partenaires.')->group(function () {
+// PARTENAIRES (DSA)
+// ⚠️ RÈGLE : toutes les routes STATIQUES avant les DYNAMIQUES
+// ============================================================
+Route::middleware('auth:sanctum')->prefix('dsa/partenaires')->name('dsa.partenaires.')->group(function () {
+
+    // ─── 1. Routes STATIQUES (en premier)
     Route::get('stats/globales', [PartenaireController::class, 'statistiquesGlobales'])->name('stats.globales');
+    Route::get('/',              [PartenaireController::class, 'index'])->name('index');
+    Route::post('/',             [PartenaireController::class, 'store'])->name('store');
+    Route::get('/options',       [PartenaireController::class, 'options'])->name('options');   // ⬅️ ICI
 
-    Route::get('/',        [PartenaireController::class, 'index'])->name('index');
-    Route::post('/',       [PartenaireController::class, 'store'])->name('store');
+    // ─── 2. Routes DYNAMIQUES (après, avec contrainte whereNumber)
+    Route::get('/{partenaire}',          [PartenaireController::class, 'show'])->whereNumber('partenaire')->name('show');
+    Route::put('/{partenaire}',          [PartenaireController::class, 'update'])->whereNumber('partenaire')->name('update');
+    Route::patch('/{partenaire}/statut', [PartenaireController::class, 'changerStatut'])->whereNumber('partenaire')->name('statut');
 
-    Route::get('/{partenaire}',        [PartenaireController::class, 'show'])->name('show');
-    Route::put('/{partenaire}',        [PartenaireController::class, 'update'])->name('update');
-    Route::patch('/{partenaire}/statut', [PartenaireController::class, 'changerStatut'])->name('statut');
+    Route::get('/{partenaire}/dashboard', [PartenaireController::class, 'dashboard'])->whereNumber('partenaire')->name('dashboard');
+    Route::get('/{partenaire}/produits',  [PartenaireController::class, 'suiviProduits'])->whereNumber('partenaire')->name('produits');
+    Route::get('/{partenaire}/agents',    [PartenaireController::class, 'suiviAgents'])->whereNumber('partenaire')->name('agents');
+    Route::get('/{partenaire}/export',    [PartenaireController::class, 'export'])->whereNumber('partenaire')->name('export');
 
-    Route::get('/{partenaire}/dashboard',  [PartenaireController::class, 'dashboard'])->name('dashboard');
-    Route::get('/{partenaire}/produits',   [PartenaireController::class, 'suiviProduits'])->name('produits');
-    Route::get('/{partenaire}/agents',     [PartenaireController::class, 'suiviAgents'])->name('agents');
-    Route::get('/{partenaire}/export',     [PartenaireController::class, 'export'])->name('export');
+    Route::get('/{partenaire}/rapprochements',  [PartenaireController::class, 'rapprochements'])->whereNumber('partenaire')->name('rapprochements');
+    Route::post('/{partenaire}/rapprochements', [PartenaireController::class, 'creerRapprochement'])->whereNumber('partenaire')->name('rapprochements.store');
 
-    Route::get('/{partenaire}/rapprochements',  [PartenaireController::class, 'rapprochements'])->name('rapprochements');
-    Route::post('/{partenaire}/rapprochements', [PartenaireController::class, 'creerRapprochement'])->name('rapprochements.store');
-
-    Route::post('/{partenaire}/produits',               [PartenaireController::class, 'attacherProduit'])->name('produits.attacher');
-    Route::delete('/{partenaire}/produits/{idProduit}', [PartenaireController::class, 'detacherProduit'])->name('produits.detacher');
+    Route::post('/{partenaire}/produits',               [PartenaireController::class, 'attacherProduit'])->whereNumber('partenaire')->name('produits.attacher');
+    Route::delete('/{partenaire}/produits/{idProduit}', [PartenaireController::class, 'detacherProduit'])->whereNumber('partenaire')->whereNumber('idProduit')->name('produits.detacher');
 });
-
 // ============================================================
 // CAMPAGNES
 // ============================================================
@@ -377,14 +411,15 @@ Route::prefix('campagnes')->name('campagnes.')->group(function () {
 // ============================================================
 // ZONES
 // ============================================================
-Route::middleware('auth:sanctum')->prefix('zones')->name('zones.')->group(function () {
-    Route::get('options', [ZoneController::class, 'options'])->name('options');
-    Route::get('/',   [ZoneController::class, 'index'])->name('index');
-    Route::post('/',  [ZoneController::class, 'store'])->name('store');
-    Route::get('/{zone}',          [ZoneController::class, 'show'])->name('show');
-    Route::put('/{zone}',          [ZoneController::class, 'update'])->name('update');
-    Route::delete('/{zone}',       [ZoneController::class, 'destroy'])->name('destroy');
-    Route::patch('/{zone}/statut', [ZoneController::class, 'changerStatut'])->name('statut');
+Route::middleware('auth:sanctum')->prefix('zones')->group(function () {
+    Route::get('/options', [ZoneController::class, 'options'])->middleware('permission:dsa.zones.view');
+    Route::get('/superviseurs', [ZoneController::class, 'superviseurs'])->middleware('permission:dsa.zones.view');
+
+    Route::get('/', [ZoneController::class, 'index'])->middleware('permission:dsa.zones.view');
+    Route::post('/', [ZoneController::class, 'store'])->middleware('permission:dsa.zones.manage');
+    Route::get('/{id}', [ZoneController::class, 'show'])->middleware('permission:dsa.zones.view');
+    Route::put('/{id}', [ZoneController::class, 'update'])->middleware('permission:dsa.zones.manage');
+    Route::delete('/{id}', [ZoneController::class, 'destroy'])->middleware('permission:dsa.zones.manage');
 });
 
 // ============================================================

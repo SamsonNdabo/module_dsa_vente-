@@ -2,7 +2,7 @@
     'use strict';
     if (!document.getElementById('table-body')) return;
 
-    let state = { page: 1, recherche: '' };
+    const state = { page: 1, recherche: '', statut: '' };
 
     const $  = sel => document.querySelector(sel);
     const $$ = sel => [...document.querySelectorAll(sel)];
@@ -24,22 +24,33 @@
             window.location.href = window.APP_BASE + '/login';
             return;
         }
-        await loadActivations();
-        await loadClients();
-        await loadProduitsSim();
         attachEvents();
+        await Promise.all([loadClients(), loadProduitsSim(), loadStats()]);
+        await loadActivations();
     }
 
+    /* ─── Stats serveur ─── */
+    async function loadStats() {
+        try {
+            const res = await API.get('/dsa/activations-sim/stats');
+            if (!res.ok) return;
+            const d = res.data?.data || {};
+            $('#stat-activees').textContent = d.activees    ?? '—';
+            $('#stat-mois').textContent     = d.ce_mois     ?? '—';
+            $('#stat-attente').textContent  = d.desactivees ?? '—';
+        } catch (e) { console.error(e); }
+    }
+
+    /* ─── Liste ─── */
     async function loadActivations(page = 1) {
         state.page = page;
         const tbody = $('#table-body');
         tbody.innerHTML = `<tr><td colspan="7" class="p-10 text-center text-gray-400">
             <i class="fas fa-spinner fa-spin text-2xl"></i></td></tr>`;
 
-        const params = new URLSearchParams({
-            page, per_page: 15,
-            ...(state.recherche && { q: state.recherche }),
-        });
+        const params = new URLSearchParams({ page, per_page: 15 });
+        if (state.recherche) params.append('numero', state.recherche);
+        if (state.statut)    params.append('statut', state.statut);
 
         try {
             const res = await API.get('/dsa/activations-sim?' + params);
@@ -47,12 +58,9 @@
                 tbody.innerHTML = `<tr><td colspan="7" class="p-10 text-center text-red-500">Erreur ${res.status}</td></tr>`;
                 return;
             }
-
             const items = res.data?.data || [];
             const meta  = res.data?.meta || {};
-
             renderTable(items);
-            computeStats(items);
 
             if (meta.last_page > 1) {
                 UI.renderPagination($('#pagination'), {
@@ -68,20 +76,14 @@
         }
     }
 
-    function computeStats(items) {
-        $('#stat-activees').textContent = items.filter(a => a.statut === 'ACTIVEE').length;
-        $('#stat-mois').textContent = items.filter(a => {
-            if (!a.activated_at) return false;
-            const d = new Date(a.activated_at);
-            const now = new Date();
-            return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-        }).length;
-        $('#stat-attente').textContent = items.filter(a => a.statut !== 'ACTIVEE').length;
+    function statutBadge(statut) {
+        return statut === 'ACTIVE'
+            ? '<span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-100 text-emerald-700">Active</span>'
+            : '<span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-gray-200 text-gray-700">Désactivée</span>';
     }
 
     function renderTable(items) {
         const tbody = $('#table-body');
-
         if (!items.length) {
             tbody.innerHTML = `<tr><td colspan="7" class="p-10 text-center text-gray-400">
                 <i class="fas fa-inbox text-3xl mb-2 block"></i>Aucune activation SIM</td></tr>`;
@@ -90,23 +92,37 @@
 
         tbody.innerHTML = items.map(a => `
             <tr class="hover:bg-gray-50">
-                <td class="px-4 py-3 font-mono text-xs">${UI.escapeHtml(a.reference)}</td>
-                <td class="px-4 py-3 font-medium">${UI.escapeHtml(a.identifiant)}</td>
+                <td class="px-4 py-3 font-mono text-xs">${UI.escapeHtml(a.reference || '—')}</td>
+                <td class="px-4 py-3 font-medium">${UI.escapeHtml(a.numero_telephone || '—')}</td>
                 <td class="px-4 py-3 text-gray-700">${UI.escapeHtml(a.client?.nom_complet || '—')}</td>
-                <td class="px-4 py-3 text-gray-600">${UI.escapeHtml(a.agent_dsa?.prenom ? a.agent_dsa.prenom + ' ' + a.agent_dsa.nom : '—')}</td>
+                <td class="px-4 py-3">${statutBadge(a.statut)}</td>
                 <td class="px-4 py-3 text-gray-600 text-xs">
-                    ${a.activated_at ? UI.escapeHtml(new Date(a.activated_at).toLocaleString('fr-FR')) : '—'}
+                    ${a.date_statut ? UI.escapeHtml(new Date(a.date_statut).toLocaleDateString('fr-FR')) : '—'}
                 </td>
                 <td class="px-4 py-3 text-center">
                     ${a.preuve_fichier_ref
                         ? '<i class="fas fa-check-circle text-emerald-500"></i>'
                         : '<i class="fas fa-times-circle text-red-500"></i>'}
                 </td>
-                <td class="px-4 py-3 text-right">
+                <td class="px-4 py-3 text-right space-x-1">
                     ${a.preuve_fichier_ref ? `
                         <button data-action="download" data-id="${a.id}"
-                                class="px-2 py-1 text-xs text-indigo-600 bg-indigo-50 rounded hover:bg-indigo-100">
+                                class="px-2 py-1 text-xs text-indigo-600 bg-indigo-50 rounded hover:bg-indigo-100"
+                                title="Télécharger la preuve">
                             <i class="fas fa-download"></i>
+                        </button>
+                    ` : `
+                        <button data-action="joindre" data-id="${a.id}"
+                                class="px-2 py-1 text-xs text-amber-700 bg-amber-50 rounded hover:bg-amber-100"
+                                title="Joindre une preuve">
+                            <i class="fas fa-upload"></i>
+                        </button>
+                    `}
+                    ${a.statut === 'DESACTIVE' && a.preuve_fichier_ref ? `
+                        <button data-action="activer" data-id="${a.id}"
+                                class="px-2 py-1 text-xs text-emerald-700 bg-emerald-50 rounded hover:bg-emerald-100"
+                                title="Activer">
+                            <i class="fas fa-check"></i>
                         </button>
                     ` : ''}
                 </td>
@@ -114,16 +130,17 @@
         `).join('');
     }
 
+    /* ─── Selects ─── */
     async function loadClients() {
         try {
-            const res = await API.get('/clients?per_page=500');
+            const res = await API.get('/dsa/clients?per_page=500');
             if (!res.ok) return;
             const items = res.data?.data || res.data || [];
             const select = $('#sim-client');
             items.forEach(c => {
                 const opt = document.createElement('option');
                 opt.value = c.id;
-                opt.textContent = `${c.nom_complet} (${c.telephone || '—'})`;
+                opt.textContent = `${c.nom_complet}${c.telephone ? ' (' + c.telephone + ')' : ''}`;
                 select.appendChild(opt);
             });
         } catch (e) { console.error(e); }
@@ -131,26 +148,32 @@
 
     async function loadProduitsSim() {
         try {
-            const res = await API.get('/produits?per_page=500&gere_imei=1');
+            // On filtre côté client sur le type CARTE_SIM
+            const res = await API.get('/produits?per_page=500');
             if (!res.ok) return;
             const items = res.data?.data || res.data || [];
             const select = $('#sim-produit');
-            items.forEach(p => {
-                const opt = document.createElement('option');
-                opt.value = p.id;
-                opt.textContent = p.nom;
-                select.appendChild(opt);
-            });
+            items
+                .filter(p => {
+                    const t = Array.isArray(p.type) ? p.type[0] : p.type;
+                    return t === 'CARTE_SIM' && p.actif;
+                })
+                .forEach(p => {
+                    const opt = document.createElement('option');
+                    opt.value = p.id;
+                    opt.textContent = p.nom;
+                    select.appendChild(opt);
+                });
         } catch (e) { console.error(e); }
     }
 
+    /* ─── Modales ─── */
     function openModal(id) {
         const el = document.getElementById(id);
         if (!el) return;
         el.classList.remove('hidden');
         el.classList.add('flex');
     }
-
     function closeModal(id) {
         const el = document.getElementById(id);
         if (!el) return;
@@ -158,6 +181,7 @@
         el.classList.remove('flex');
     }
 
+    /* ─── Soumission : activation avec preuve ─── */
     async function submitActivation(e) {
         e.preventDefault();
         const btn = $('#btn-activer');
@@ -165,10 +189,12 @@
 
         try {
             const fd = new FormData();
-            fd.append('client_id',   $('#sim-client').value);
-            fd.append('produit_id',  $('#sim-produit').value);
-            fd.append('identifiant', $('#sim-identifiant').value.trim());
-            fd.append('notes',       $('#sim-notes').value.trim());
+            fd.append('client_id',        $('#sim-client').value);
+            fd.append('produit_id',       $('#sim-produit').value);
+            fd.append('numero_telephone', $('#sim-numero').value.trim());
+            fd.append('date',             $('#sim-date').value);
+            const notes = $('#sim-notes').value.trim();
+            if (notes) fd.append('notes', notes);
 
             const fichier = $('#sim-preuve').files[0];
             if (!fichier) {
@@ -179,7 +205,7 @@
             fd.append('preuve', fichier);
 
             const token = localStorage.getItem('auth_token');
-            const res = await fetch(`${window.APP_BASE}/api/dsa/activations-sim`, {
+            const res = await fetch(`${window.APP_BASE}/api/dsa/activations-sim/activer`, {
                 method: 'POST',
                 headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' },
                 body: fd,
@@ -191,7 +217,7 @@
                 toast('success', 'SIM activée avec succès !');
                 closeModal('sim-modal');
                 $('#sim-form').reset();
-                loadActivations(1);
+                await Promise.all([loadActivations(1), loadStats()]);
             } else {
                 const err = await res.json().catch(() => ({}));
                 const msg = err.errors
@@ -206,13 +232,13 @@
         }
     }
 
+    /* ─── Télécharger la preuve ─── */
     async function downloadPreuve(id) {
         try {
             const token = localStorage.getItem('auth_token');
             const res = await fetch(`${window.APP_BASE}/api/dsa/activations-sim/${id}/preuve`, {
                 headers: { 'Authorization': 'Bearer ' + token },
             });
-
             if (!res.ok) { toast('danger', 'Téléchargement impossible'); return; }
 
             const blob = await res.blob();
@@ -234,16 +260,79 @@
         }
     }
 
+    /* ─── Joindre une preuve à une carte existante ─── */
+    function joindrePreuve(id) {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/*,application/pdf';
+        input.onchange = async () => {
+            const fichier = input.files[0];
+            if (!fichier) return;
+
+            const fd = new FormData();
+            fd.append('preuve', fichier);
+
+            try {
+                const token = localStorage.getItem('auth_token');
+                const res = await fetch(`${window.APP_BASE}/api/dsa/activations-sim/${id}/preuve`, {
+                    method: 'POST',
+                    headers: { 'Authorization': 'Bearer ' + token, 'Accept': 'application/json' },
+                    body: fd,
+                });
+                if (res.ok) {
+                    toast('success', 'Preuve ajoutée.');
+                    await Promise.all([loadActivations(state.page), loadStats()]);
+                } else {
+                    const err = await res.json().catch(() => ({}));
+                    toast('danger', err.message || 'Erreur upload');
+                }
+            } catch (e) {
+                console.error(e);
+                toast('danger', 'Erreur réseau');
+            }
+        };
+        input.click();
+    }
+
+    /* ─── Activer une carte déjà enregistrée ─── */
+    async function activerExistante(id) {
+        try {
+            const res = await API.post(`/dsa/activations-sim/${id}/statut`, {
+                statut: 'ACTIVE',
+                date: new Date().toISOString().slice(0, 10),
+            });
+            if (res.ok) {
+                toast('success', 'Carte activée.');
+                await Promise.all([loadActivations(state.page), loadStats()]);
+            } else {
+                const err = res.data || {};
+                toast('danger', err.message || 'Activation impossible (preuve manquante ?)');
+            }
+        } catch (e) {
+            console.error(e);
+            toast('danger', 'Erreur réseau');
+        }
+    }
+
     function attachEvents() {
         $('#search-input')?.addEventListener('input', UI.debounce(e => {
             state.recherche = e.target.value.trim();
             loadActivations(1);
         }, 400));
 
-        $('#btn-refresh')?.addEventListener('click', () => loadActivations(state.page));
+        $('#filtre-statut')?.addEventListener('change', e => {
+            state.statut = e.target.value;
+            loadActivations(1);
+        });
+
+        $('#btn-refresh')?.addEventListener('click', () => {
+            loadActivations(state.page);
+            loadStats();
+        });
 
         $('#btn-new')?.addEventListener('click', () => {
             $('#sim-form').reset();
+            $('#sim-date').value = new Date().toISOString().slice(0, 10);
             openModal('sim-modal');
         });
 
@@ -252,7 +341,12 @@
         document.addEventListener('click', e => {
             const btn = e.target.closest('[data-action]');
             if (!btn) return;
-            if (btn.dataset.action === 'download') downloadPreuve(btn.dataset.id);
+            const id = btn.dataset.id;
+            switch (btn.dataset.action) {
+                case 'download': downloadPreuve(id); break;
+                case 'joindre':  joindrePreuve(id);  break;
+                case 'activer':  activerExistante(id); break;
+            }
         });
 
         $$('[data-close-modal]').forEach(b => {

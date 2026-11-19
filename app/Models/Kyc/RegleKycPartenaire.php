@@ -1,6 +1,9 @@
 <?php
 
 namespace App\Models\Kyc;
+use App\Models\Partenaire\Partenaire;   // ⬅️ AJOUT : chemin correct
+use App\Models\Produit;                 // ⬅️ AJOUT
+use App\Models\ProduitEpargne; 
 
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;

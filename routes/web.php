@@ -2,6 +2,8 @@
 
 use Illuminate\Support\Facades\Route;
 
+
+use App\Http\Controllers\Souscription\WizardController;
 // ============================================================
 // ROUTES WEB (frontend uniquement — pas de controller)
 // ============================================================
@@ -47,3 +49,12 @@ Route::get('/campagnes/{id}/objectifs-mesurables',fn($id) => view('campagnes.obj
 Route::get('/souscriptions', fn() => view('souscriptions.index'))->name('souscriptions.index');
 Route::get('/stock-dsa', fn() => view('stock_dsa.index'))->name('stock_dsa.index');
 Route::get('/activations-sim', fn() => view('activations_sim.index'))->name('activations_sim.index');
+
+Route::prefix('souscriptions')->name('souscriptions.')->group(function () {
+    Route::get('/',              [WizardController::class, 'index'])->name('index');
+    Route::get('/suivi',         [WizardController::class, 'suivi'])->name('suivi');
+});
+
+// routes/web.php
+Route::get('/livraisons', fn () => view('livraisons.index'))->name('livraisons.index');
+

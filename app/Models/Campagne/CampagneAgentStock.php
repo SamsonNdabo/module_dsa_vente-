@@ -53,7 +53,7 @@ class CampagneAgentStock extends Model
 
     public function campagneAgent(): BelongsTo
     {
-        return $this->belongsTo(CampagneAgent::class, 'id_campagne_agent');
+        return $this->belongsTo(CampagneAgentDsa::class, 'id_campagne_agent');
     }
 
     public function produit(): BelongsTo

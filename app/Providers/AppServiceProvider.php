@@ -9,6 +9,8 @@ use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Database\Eloquent\Model;
+use App\Models\AgentDsa\AgentDsa;
 
 // Import des modèles et observers
 use App\Models\Campagne\CampagneOperation;
@@ -29,6 +31,12 @@ class AppServiceProvider extends ServiceProvider
      */
     public function boot(): void
     {
+
+        //  Lance une exception si on essaie de remplir un champ non-fillable
+        Model::preventSilentlyDiscardingAttributes(!app()->isProduction());
+        Model::preventLazyLoading(!app()->isProduction());
+        //
+        AgentDsa::observe(\App\Observers\AgentDsaObserver::class);
         // Sécurisation de l'accès à la documentation Scramble via Gate
         Gate::define('viewApiDocs', function ($user = null) {
             // En production, on vérifie l'adresse IP de la requête en cours

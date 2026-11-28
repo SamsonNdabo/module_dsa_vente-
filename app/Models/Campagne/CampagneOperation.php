@@ -5,8 +5,15 @@ namespace App\Models\Campagne;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
-use App\Models\Agent;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+use App\Models\AgentDsa;
 use App\Models\Produit;
+use App\Models\Visite;
+use App\Models\Facture;
+use App\Models\Client;
+use App\Models\PlainteSuggestion\Suggestion;
+use App\Models\PlainteSuggestion\Plainte;
+use App\Models\Epargne\ProduitEpargne;
 
 class CampagneOperation extends Model
 {
@@ -27,14 +34,14 @@ class CampagneOperation extends Model
     ];
 
     protected $casts = [
-        'date_operation' => 'datetime',
+        'date_operation'       => 'datetime',
         'compte_dans_objectif' => 'boolean',
-        'montant_operation' => 'decimal:2',
-        'quantite_operation' => 'integer',
+        'montant_operation'    => 'decimal:2',
+        'quantite_operation'   => 'integer',
     ];
 
     // ============================================================
-    // RELATIONS
+    // RELATIONS DIRECTES (clés étrangères)
     // ============================================================
 
     public function campagne(): BelongsTo
@@ -44,7 +51,7 @@ class CampagneOperation extends Model
 
     public function agent(): BelongsTo
     {
-        return $this->belongsTo(Agent::class, 'id_agent');
+        return $this->belongsTo(AgentDsa::class, 'id_agent');
     }
 
     public function produit(): BelongsTo
@@ -52,20 +59,150 @@ class CampagneOperation extends Model
         return $this->belongsTo(Produit::class, 'id_produit');
     }
 
+    /**
+     * Commissions générées pour cette opération.
+     * Le lien se fait via `id_operation_source` (string).
+     */
+    public function commissions(): HasMany
+    {
+        return $this->hasMany(
+            CommissionGeneree::class,
+            'id_operation_source',
+            'id_operation_source'
+        );
+    }
+
     // ============================================================
-    // RELATION POLYMORPHE (OPTIONNEL MAIS RECOMMANDÉ)
+    // RÉCUPÉRATION DE LA SOURCE (approche corrigée)
     // ============================================================
-    // Permet de récupérer directement l'objet source (Client, Vente, Visite...)
-    // en fonction du type_operation.
-    
-    public function source()
+    //
+    // ⚠️ On ne peut PAS retourner une relation `belongsTo` depuis un `match()`.
+    //    PHP exécute la méthode `belongsTo()` et `match` attend un résultat,
+    //    pas une déclaration. C'est la source du ParseError.
+    //
+    //    Solution : méthode utilitaire qui charge l'objet à la demande,
+    //    retourne une instance de Model ou null.
+
+    public function chargerSource(): ?Model
+    {
+        // Sécurité : BONUS-xxx n'a pas de source externe
+        if (str_starts_with((string) $this->id_operation_source, 'BONUS-')) {
+            return null;
+        }
+
+        return match ($this->type_operation) {
+            'CREATION_CLIENT'  => Client::find($this->id_operation_source),
+            'VENTE'            => Facture::find($this->id_operation_source),
+            'VISITE'           => Visite::find($this->id_operation_source),
+            'COLLECTE_EPARGNE' => ProduitEpargne::find($this->id_operation_source),
+            'PLAINTE'          => Plainte::find($this->id_operation_source),
+            'SUGGESTION'       => Suggestion::find($this->id_operation_source),
+            default            => null,
+        };
+    }
+
+    // ============================================================
+    // HELPERS MÉTIER
+    // ============================================================
+
+    /**
+     * Indique si cette opération est un bonus de classement
+     * (et non une opération terrain).
+     */
+    public function estBonus(): bool
+    {
+        return str_starts_with((string) $this->id_operation_source, 'BONUS-');
+    }
+
+    /**
+     * Indique si cette opération est une commission d'opération.
+     */
+    public function estCommissionOperation(): bool
+    {
+        return ! $this->estBonus();
+    }
+
+    /**
+     * Libellé français du type d'opération.
+     */
+    public function libelleType(): string
     {
         return match ($this->type_operation) {
-            'CREATION_CLIENT' => $this->belongsTo(\App\Models\Client::class, 'id_operation_source'),
-            'VENTE'           => $this->belongsTo(\App\Models\Vente::class, 'id_operation_source'),
-            'VISITE'          => $this->belongsTo(\App\Models\Visite::class, 'id_operation_source'),
-            // Ajoutez d'autres cas au besoin (PLAINTE, SUGGESTION, etc.)
-            default           => null,
+            'CREATION_CLIENT'  => 'Création client',
+            'VENTE'            => 'Vente',
+            'VISITE'           => 'Visite',
+            'COLLECTE_EPARGNE' => 'Collecte épargne',
+            'PLAINTE'          => 'Plainte',
+            'SUGGESTION'       => 'Suggestion',
+            default            => $this->type_operation ?? '—',
         };
+    }
+
+    /**
+     * Extrait l'ID de facture depuis "42:7" → 42
+     * Utile pour retrouver la facture source d'une vente multi-produits.
+     */
+    public function factureId(): ?int
+    {
+        if ($this->type_operation !== 'VENTE') {
+            return null;
+        }
+
+        $parts = explode(':', (string) $this->id_operation_source);
+
+        return isset($parts[0]) ? (int) $parts[0] : null;
+    }
+
+    /**
+     * Extrait l'ID de produit depuis "42:7" → 7
+     */
+    public function produitIdDepuisSource(): ?int
+    {
+        if ($this->type_operation !== 'VENTE') {
+            return null;
+        }
+
+        $parts = explode(':', (string) $this->id_operation_source);
+
+        return isset($parts[1]) ? (int) $parts[1] : null;
+    }
+
+    // ============================================================
+    // SCOPES UTILES
+    // ============================================================
+
+    public function scopeVentes($query)
+    {
+        return $query->where('type_operation', 'VENTE');
+    }
+
+    public function scopeDuType($query, string $type)
+    {
+        return $query->where('type_operation', $type);
+    }
+
+    public function scopePourAgent($query, int $idAgent)
+    {
+        return $query->where('id_agent', $idAgent);
+    }
+
+    public function scopeDansObjectif($query)
+    {
+        return $query->where('compte_dans_objectif', true);
+    }
+
+    public function scopeEntreDates($query, $debut, $fin)
+    {
+        return $query->whereBetween('date_operation', [$debut, $fin]);
+    }
+
+    public function scopeBonus($query)
+    {
+        return $query->where('id_operation_source', 'LIKE', 'BONUS-%');
+    }
+
+    public function scopeSansBonus($query)
+    {
+        return $query->where('id_operation_source', 'NOT LIKE', 'BONUS-%');
     }
 }

@@ -2,6 +2,11 @@
 
 namespace App\Models\Agent;
 
+use App\Models\AgentDsa;
+use App\Models\Campagne\Campagne;
+use App\Models\Partenaire;
+use App\Models\Utilisateur;
+use App\Models\Zone;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
@@ -9,7 +14,7 @@ class AgentAffectation extends Model
 {
     protected $table = 'agent_affectations';
 
-    public $timestamps = false; // ta table n'a pas created_at/updated_at
+    public $timestamps = false;
 
     protected $fillable = [
         'agent_dsa_id', 'zone_id', 'superviseur_id',

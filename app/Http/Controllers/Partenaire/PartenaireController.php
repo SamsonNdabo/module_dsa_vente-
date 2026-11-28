@@ -4,136 +4,120 @@ namespace App\Http\Controllers\Partenaire;
 
 use App\Http\Controllers\Controller;
 use App\Models\Partenaire\Partenaire;
+use App\Models\Partenaire\PartenaireProduit;
+use App\Models\Produit;
+use App\Models\ProduitEpargne;
 use App\Services\Partenaire\PartenaireService;
+use App\Services\Partenaire\PartenaireExportService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Validation\Rule;
+use Illuminate\Support\Facades\Log;
+use Exception;
 
 class PartenaireController extends Controller
 {
-    public function __construct(private PartenaireService $service) {}
+    public function __construct(
+        private PartenaireService $service,
+        private PartenaireExportService $exportService
+    ) {
+        // Middleware géré dans routes/api.php
+    }
 
-    /**
-     * Liste des partenaires (Web Admin).
-     */
+    // ═════════════════════════════════════════════════════════════
+    // 1. CRUD PARTENAIRE
+    // ═════════════════════════════════════════════════════════════
+
     public function index(Request $request)
     {
         $filtres = $request->only(['statut', 'type_partenaire', 'search']);
-        $partenaires = $this->service->filtrerPartenaires($filtres)->paginate(20);
 
-        if ($request->expectsJson()) {
-            return response()->json($partenaires);
-        }
+        $partenaires = $this->service->filtrerPartenaires($filtres)
+            ->withCount('catalogue')
+            ->paginate(20);
 
-        return view('partenaires.index', compact('partenaires', 'filtres'));
+        return response()->json([
+            'success' => true,
+            'data'    => $partenaires,
+        ]);
     }
 
-    /**
-     * Formulaire de création.
-     */
-    public function create()
-    {
-        return view('partenaires.create');
-    }
-
-    /**
-     * Enregistrement d'un nouveau partenaire.
-     */
     public function store(Request $request)
     {
         $data = $request->validate([
             'code'            => 'required|string|max:30|unique:partenaires,code',
             'nom'             => 'required|string|max:150',
+            'nom_contact'     => 'nullable|string|max:150',
             'type_partenaire' => 'required|in:BANQUE,IMF,MOBILE_MONEY,ASSURANCE,COMMERCIAL,AUTRE',
             'email'           => 'required|email|max:150',
             'telephone'       => 'nullable|string|max:20',
+
+            'logo'            => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
+            'produits'        => 'nullable|array',
+            'produits.*.id_produit'        => 'required|integer',
+            'produits.*.type_produit'      => 'required|in:STOCK,EPARGNE',
+            'produits.*.prix_specifique'   => 'nullable|numeric|min:0',
+            'produits.*.commission_type'   => 'nullable|in:FIXE,POURCENTAGE',
+            'produits.*.commission_valeur' => 'nullable|numeric|min:0',
         ]);
 
         try {
             $partenaire = $this->service->creerPartenaire($data, Auth::user());
 
-            if ($request->expectsJson()) {
-                return response()->json([
-                    'message'    => 'Partenaire créé avec succès.',
-                    'partenaire' => $partenaire,
-                ], 201);
-            }
+            return response()->json([
+                'success'    => true,
+                'message'    => 'Partenaire créé avec succès.',
+                'partenaire' => $partenaire,
+            ], 201);
 
-            return redirect()->route('partenaires.index')
-                ->with('success', 'Partenaire créé avec succès.');
-        } catch (\Exception $e) {
-            if ($request->expectsJson()) {
-                return response()->json(['error' => $e->getMessage()], 422);
-            }
-            return back()->withErrors(['error' => $e->getMessage()])->withInput();
+        } catch (Exception $e) {
+            Log::error('Erreur création partenaire', ['error' => $e->getMessage()]);
+
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 422);
         }
     }
 
-    /**
-     * Affichage d'un partenaire.
-     */
-    public function show(Request $request, Partenaire $partenaire)
+    public function show(Partenaire $partenaire)
     {
-        // 🔒 Sécurité : un partenaire ne peut voir que ses propres données
-        if (!$this->service->peutAcceder(Auth::user(), $partenaire->id)) {
-            if ($request->expectsJson()) {
-                return response()->json(['error' => 'Accès refusé.'], 403);
-            }
-            abort(403);
-        }
-
         $dashboard = $this->service->dashboard($partenaire->id);
 
-        if ($request->expectsJson()) {
-            return response()->json($dashboard);
-        }
-
-        return view('partenaires.show', compact('partenaire', 'dashboard'));
+        return response()->json([
+            'success'    => true,
+            'partenaire' => $partenaire,
+            'dashboard'  => $dashboard,
+        ]);
     }
 
-    /**
-     * Formulaire de modification.
-     */
-    public function edit(Partenaire $partenaire)
-    {
-        return view('partenaires.edit', compact('partenaire'));
-    }
-
-    /**
-     * Mise à jour d'un partenaire.
-     */
     public function update(Request $request, Partenaire $partenaire)
     {
         $data = $request->validate([
             'nom'             => 'sometimes|string|max:150',
+            'nom_contact'     => 'nullable|string|max:150',
             'type_partenaire' => 'sometimes|in:BANQUE,IMF,MOBILE_MONEY,ASSURANCE,COMMERCIAL,AUTRE',
             'email'           => 'sometimes|email|max:150',
             'telephone'       => 'nullable|string|max:20',
+            'logo'            => 'nullable|image|mimes:jpeg,png,jpg,webp|max:2048',
         ]);
 
         try {
             $partenaire = $this->service->mettreAJourPartenaire($partenaire, $data);
 
-            if ($request->expectsJson()) {
-                return response()->json([
-                    'message'    => 'Partenaire mis à jour.',
-                    'partenaire' => $partenaire,
-                ]);
-            }
+            return response()->json([
+                'success'    => true,
+                'message'    => 'Partenaire mis à jour.',
+                'partenaire' => $partenaire,
+            ]);
 
-            return redirect()->route('partenaires.show', $partenaire)
-                ->with('success', 'Partenaire mis à jour.');
-        } catch (\Exception $e) {
-            if ($request->expectsJson()) {
-                return response()->json(['error' => $e->getMessage()], 422);
-            }
-            return back()->withErrors(['error' => $e->getMessage()])->withInput();
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 422);
         }
     }
 
-    /**
-     * Changement de statut (Actif / Inactif / Suspendu).
-     */
     public function changerStatut(Request $request, Partenaire $partenaire)
     {
         $request->validate([
@@ -143,137 +127,193 @@ class PartenaireController extends Controller
         try {
             $partenaire = $this->service->changerStatut($partenaire, $request->statut);
 
-            if ($request->expectsJson()) {
-                return response()->json([
-                    'message'    => "Statut changé en {$partenaire->statut}.",
-                    'partenaire' => $partenaire,
-                ]);
-            }
+            return response()->json([
+                'success'    => true,
+                'message'    => "Statut changé en {$partenaire->statut}.",
+                'partenaire' => $partenaire,
+            ]);
 
-            return back()->with('success', "Statut changé en {$partenaire->statut}.");
-        } catch (\Exception $e) {
-            if ($request->expectsJson()) {
-                return response()->json(['error' => $e->getMessage()], 422);
-            }
-            return back()->withErrors(['error' => $e->getMessage()]);
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 422);
         }
     }
 
-    /**
-     * Dashboard du partenaire (Web ou API Mobile).
-     */
-    public function dashboard(Request $request, Partenaire $partenaire)
-    {
-        if (!$this->service->peutAcceder(Auth::user(), $partenaire->id)) {
-            if ($request->expectsJson()) {
-                return response()->json(['error' => 'Accès refusé.'], 403);
-            }
-            abort(403);
-        }
+    // ═════════════════════════════════════════════════════════════
+    // 2. DASHBOARD & STATISTIQUES
+    // ═════════════════════════════════════════════════════════════
 
+    public function dashboard(Partenaire $partenaire)
+    {
         $stats = $this->service->dashboard($partenaire->id);
 
-        if ($request->expectsJson()) {
-            return response()->json($stats);
-        }
-
-        return view('partenaires.dashboard', compact('partenaire', 'stats'));
+        return response()->json([
+            'success' => true,
+            'data'    => $stats,
+        ]);
     }
 
-    /**
-     * Suivi des produits du partenaire.
-     */
-    public function suiviProduits(Request $request, Partenaire $partenaire)
+    public function statistiquesCampagne(Partenaire $partenaire, int $idCampagne)
     {
-        if (!$this->service->peutAcceder(Auth::user(), $partenaire->id)) {
-            return response()->json(['error' => 'Accès refusé.'], 403);
-        }
+        try {
+            $stats = $this->service->statistiquesCampagne($partenaire->id, $idCampagne);
 
+            return response()->json([
+                'success' => true,
+                'data'    => $stats,
+            ]);
+
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 404);
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // 3. SUIVI MÉTIER
+    // ═════════════════════════════════════════════════════════════
+
+    public function suiviProduits(Partenaire $partenaire)
+    {
         $produits = $this->service->suiviProduits($partenaire->id);
 
-        if ($request->expectsJson()) {
-            return response()->json($produits);
-        }
-
-        return view('partenaires.produits', compact('partenaire', 'produits'));
+        return response()->json([
+            'success' => true,
+            'data'    => $produits,
+        ]);
     }
 
-    /**
-     * Suivi des agents.
-     */
-    public function suiviAgents(Request $request, Partenaire $partenaire)
+    public function suiviAgents(Partenaire $partenaire)
     {
-        if (!$this->service->peutAcceder(Auth::user(), $partenaire->id)) {
-            return response()->json(['error' => 'Accès refusé.'], 403);
-        }
-
         $agents = $this->service->suiviAgents($partenaire->id);
 
-        if ($request->expectsJson()) {
-            return response()->json($agents);
-        }
-
-        return view('partenaires.agents', compact('partenaire', 'agents'));
+        return response()->json([
+            'success' => true,
+            'data'    => $agents,
+        ]);
     }
 
-    /**
-     * Export d'un rapport.
-     */
-    public function export(Request $request, Partenaire $partenaire)
-    {
-        if (!$this->service->peutAcceder(Auth::user(), $partenaire->id)) {
-            return response()->json(['error' => 'Accès refusé.'], 403);
-        }
+    // ═════════════════════════════════════════════════════════════
+    // 4. ✨ NOUVEAU : RAPPORT COMPLET
+    // ═════════════════════════════════════════════════════════════
 
+    /**
+     * GET /api/partenaires/{partenaire}/rapport
+     * GET /api/partenaires/{partenaire}/rapport?date_debut=...&date_fin=...
+     */
+    public function rapport(Request $request, Partenaire $partenaire)
+    {
         $request->validate([
             'date_debut' => 'nullable|date',
             'date_fin'   => 'nullable|date|after_or_equal:date_debut',
-            'format'     => 'nullable|in:csv,pdf',
         ]);
 
-        $rapport = $this->service->genererRapport(
-            $partenaire->id,
-            $request->date_debut,
-            $request->date_fin
-        );
+        try {
+            $rapport = $this->exportService->construireRapport(
+                $partenaire->id,
+                $request->input('date_debut'),
+                $request->input('date_fin')
+            );
 
-        // Ici on retourne le rapport JSON. Pour un vrai export :
-        // return Excel::download(new RapportExport($rapport), 'rapport.xlsx');
-        return response()->json($rapport);
+            return response()->json([
+                'success' => true,
+                'data'    => $rapport,
+            ]);
+
+        } catch (Exception $e) {
+            Log::error('Erreur génération rapport partenaire', [
+                'partenaire_id' => $partenaire->id,
+                'message'       => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 500);
+        }
     }
 
+    // ═════════════════════════════════════════════════════════════
+    // 5. ✨ NOUVEAU : EXPORT Excel / JSON
+    // ═════════════════════════════════════════════════════════════
+
     /**
-     * Liste des rapprochements financiers.
+     * GET /api/partenaires/{partenaire}/export?format=xlsx|json
+     * GET /api/partenaires/{partenaire}/export?format=xlsx&date_debut=...&date_fin=...
      */
-    public function rapprochements(Request $request, Partenaire $partenaire)
+    public function export(Request $request, Partenaire $partenaire)
     {
-        if (!$this->service->peutAcceder(Auth::user(), $partenaire->id)) {
-            return response()->json(['error' => 'Accès refusé.'], 403);
+        $request->validate([
+            'date_debut' => 'nullable|date',
+            'date_fin'   => 'nullable|date|after_or_equal:date_debut',
+            'format'     => 'nullable|in:xlsx,json',
+        ]);
+
+        $format = $request->input('format', 'xlsx');
+
+        if (!in_array($format, ['xlsx', 'json'])) {
+            return response()->json([
+                'success' => false,
+                'error'   => 'Format non supporté. Utilisez xlsx ou json.',
+            ], 422);
         }
 
+        try {
+            $dateDebut = $request->input('date_debut');
+            $dateFin   = $request->input('date_fin');
+
+            if ($format === 'json') {
+                return response()->json([
+                    'success' => true,
+                    'data'    => $this->exportService->construireRapport(
+                        $partenaire->id,
+                        $dateDebut,
+                        $dateFin
+                    ),
+                ]);
+            }
+
+            return $this->exportService->exporterExcel($partenaire, $dateDebut, $dateFin);
+
+        } catch (Exception $e) {
+            Log::error('Erreur export partenaire', [
+                'partenaire_id' => $partenaire->id,
+                'format'        => $format,
+                'message'       => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 500);
+        }
+    }
+
+    // ═════════════════════════════════════════════════════════════
+    // 6. RAPPROCHEMENT FINANCIER
+    // ═════════════════════════════════════════════════════════════
+
+    public function rapprochements(Partenaire $partenaire)
+    {
         $enEcart = $this->service->rapprochementsEnEcart($partenaire->id);
 
-        if ($request->expectsJson()) {
-            return response()->json($enEcart);
-        }
-
-        return view('partenaires.rapprochements', compact('partenaire', 'enEcart'));
+        return response()->json([
+            'success' => true,
+            'data'    => $enEcart,
+        ]);
     }
 
-    /**
-     * Créer un rapprochement.
-     */
     public function creerRapprochement(Request $request, Partenaire $partenaire)
     {
-        if (!$this->service->peutAcceder(Auth::user(), $partenaire->id)) {
-            return response()->json(['error' => 'Accès refusé.'], 403);
-        }
-
         $data = $request->validate([
             'periode_debut'    => 'required|date',
             'periode_fin'      => 'required|date|after_or_equal:periode_debut',
             'montant_confirme' => 'required|numeric|min:0',
-            'commentaire'      => 'nullable|string',
+            'commentaire'      => 'nullable|string|max:500',
         ]);
 
         try {
@@ -285,40 +325,101 @@ class PartenaireController extends Controller
                 $data['commentaire'] ?? null
             );
 
-            if ($request->expectsJson()) {
-                return response()->json([
-                    'message'       => 'Rapprochement enregistré.',
-                    'rapprochement' => $rapprochement,
-                ], 201);
-            }
+            return response()->json([
+                'success'       => true,
+                'message'       => 'Rapprochement enregistré.',
+                'rapprochement' => $rapprochement,
+            ], 201);
 
-            return back()->with('success', 'Rapprochement enregistré.');
-        } catch (\Exception $e) {
-            if ($request->expectsJson()) {
-                return response()->json(['error' => $e->getMessage()], 422);
-            }
-            return back()->withErrors(['error' => $e->getMessage()]);
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 422);
         }
     }
 
-     /**
-     * GET /api/dsa/partenaires/options
-     */
-    public function options(Request $request)
+    // ═════════════════════════════════════════════════════════════
+    // 7. CATALOGUE PRODUITS
+    // ═════════════════════════════════════════════════════════════
+
+    public function catalogue(Partenaire $partenaire)
     {
-        $this->exiger($request, 'dsa.partenaires.gerer');
+        $catalogue = $this->service->getCataloguePartenaire($partenaire->id);
 
         return response()->json([
             'success' => true,
-            'data'    => Partenaire::where('actif', true)
-                ->orderBy('nom')
-                ->select('id', 'code', 'nom', 'type')
-                ->get(),
+            'data'    => $catalogue,
         ]);
     }
 
-    private function exiger(Request $request, string $permission): void
+    public function catalogueDisponible(Partenaire $partenaire)
     {
-        abort_unless($request->user()?->hasPermission($permission), 403, 'Action non autorisée');
+        $disponibles = $this->service->getProduitsDisponibles($partenaire->id);
+
+        return response()->json([
+            'success' => true,
+            'data'    => $disponibles,
+        ]);
+    }
+
+    public function associerProduit(Request $request, Partenaire $partenaire)
+    {
+        $data = $request->validate([
+            'type_produit'         => 'required|in:STOCK,EPARGNE',
+            'id_produit'           => 'required|integer',
+            'prix_specifique'      => 'nullable|numeric|min:0',
+            'commission_specifique'=> 'nullable|numeric|min:0',
+        ]);
+
+        try {
+            $produit = $data['type_produit'] === 'STOCK'
+                ? Produit::findOrFail($data['id_produit'])
+                : ProduitEpargne::findOrFail($data['id_produit']);
+
+            $partenaire->catalogue()->updateOrCreate(
+                [
+                    'id_produit'   => $produit->id,
+                    'type_produit' => $data['type_produit'],
+                ],
+                [
+                    'actif'                 => true,
+                    'prix_specifique'       => $data['prix_specifique'] ?? null,
+                    'commission_specifique' => $data['commission_specifique'] ?? null,
+                    'date_ajout'            => now(),
+                ]
+            );
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Produit ajouté au catalogue.',
+            ], 201);
+
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 422);
+        }
+    }
+
+    public function retirerProduit(Partenaire $partenaire, $idProduitPivot)
+    {
+        try {
+            PartenaireProduit::where('id_partenaire', $partenaire->id)
+                ->where('id', $idProduitPivot)
+                ->delete();
+
+            return response()->json([
+                'success' => true,
+                'message' => 'Produit retiré du catalogue.',
+            ]);
+
+        } catch (Exception $e) {
+            return response()->json([
+                'success' => false,
+                'error'   => $e->getMessage(),
+            ], 422);
+        }
     }
 }

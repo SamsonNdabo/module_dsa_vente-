@@ -72,7 +72,7 @@ class Campagne extends Model
     }
 
     /**
-     * ✅ CORRECTION : On utilise belongsToMany et on précise la jointure avec AgentDsa
+     *  CORRECTION : On utilise belongsToMany et on précise la jointure avec AgentDsa
      */
     public function agents(): BelongsToMany
     {

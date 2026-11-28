@@ -27,6 +27,7 @@ use App\Http\Controllers\Dsa\DemandeController;
 use App\Http\Controllers\Dsa\SouscriptionController;
 // use App\Http\Controllers\Dsa\ProduitEpargneController;
 use App\Http\Controllers\Dsa\ActivationSimController;
+use App\Http\Controllers\Dsa\CommandeDsaController;
 use App\Http\Controllers\Dsa\LivraisonDsaController;
 
 // ============================================================
@@ -114,9 +115,9 @@ Route::middleware('auth:sanctum')->prefix('dsa/agents')->group(function () {
     Route::put('/{id}',       [AgentDsaController::class, 'update'])->whereNumber('id');
     Route::delete('/{id}',    [AgentDsaController::class, 'destroy'])->whereNumber('id');
     Route::post('/{id}/statut',     [AgentDsaController::class, 'changerStatut'])->whereNumber('id');
-    Route::put('/{id}/affectation', [AgentDsaController::class, 'affecter'])->whereNumber('id');
-});
-// ============================================================
+    Route::put('/{id}/affectation', [AgentDsaController::class, 'affecter'])->whereNumber('id'); 
+    Route::put('/affectationmultiple', [AgentDsaController::class, 'affecterMultiple'])->middleware('permission:dsa.agents.manage');
+    });// ============================================================
 // AFFECTATIONS AGENTS
 // ============================================================
 // Route::middleware('auth:sanctum')->prefix('dsa/agents')->group(function () {
@@ -220,16 +221,26 @@ Route::middleware('auth:sanctum')->prefix('dsa')->group(function () {
 
 });
 
-Route::middleware('auth:sanctum')->prefix('dsa/livraisons')->group(function () {
-    Route::get('/',           [LivraisonDsaController::class, 'index']);
-    Route::get('/{id}',       [LivraisonDsaController::class, 'show'])->whereNumber('id');
-    Route::post('/{id}/livrer', [LivraisonDsaController::class, 'livrer'])->whereNumber('id');
-    Route::get('/{id}/preuves/{index}', [LivraisonDsaController::class, 'telechargerPreuve'])
-        ->whereNumber('id')->whereNumber('index');
-});
+Route::middleware('auth:sanctum')->prefix('dsa')->group(function () {
+    // Commandes DSA (occurrences, paiement, préparation, expédition, livraison, annulation)
+    Route::get('commandes', [CommandeDsaController::class, 'index']);
+    Route::get('commandes/{id}', [CommandeDsaController::class, 'show']);
+    Route::post('commandes/{id}/paiement', [CommandeDsaController::class, 'payer']);
+    Route::post('commandes/{id}/paiement/verifier', [CommandeDsaController::class, 'verifierPaiement']);
+    Route::get('commandes/{id}/imeis-disponibles', [CommandeDsaController::class, 'imeisDisponibles']);
+    Route::post('commandes/{id}/preparation', [CommandeDsaController::class, 'preparer']);
+    Route::post('commandes/{id}/prete', [CommandeDsaController::class, 'marquerPrete']);
+    Route::post('commandes/{id}/expedition', [CommandeDsaController::class, 'expedier']);
+    Route::post('commandes/{id}/livraison', [CommandeDsaController::class, 'livrer']);
+    Route::post('commandes/{id}/annulation', [CommandeDsaController::class, 'annuler']);
 
-Route::middleware('auth:sanctum')->get(
-    '/dsa/factures/{id}/livraison',[LivraisonDsaController::class, 'pourFacture'])->whereNumber('id');
+    // Livraisons centralisées (occurrences de commandes ET factures)
+    Route::get('livraisons', [LivraisonDsaController::class, 'index']);
+    Route::get('livraisons/{id}', [LivraisonDsaController::class, 'show']);
+    Route::post('livraisons/{id}/livrer', [LivraisonDsaController::class, 'livrer']);
+    Route::get('livraisons/{id}/preuves/{index}', [LivraisonDsaController::class, 'telechargerPreuve']);
+    Route::get('factures/{id}/livraison', [LivraisonDsaController::class, 'pourFacture']);
+});
 
 
 

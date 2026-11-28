@@ -5,7 +5,7 @@ namespace App\Models\Kyc;
 use App\Models\Client;              // ⬅️ AJOUT
 use App\Models\AgentDsa;            // ⬅️ AJOUT
 use App\Models\Partenaire\Partenaire; // ⬅️ AJOUT (si pas déjà)
-use App\Models\ProduitDsa;          // ⬅️ AJOUT (si pas déjà)
+use App\Models\Produit;          // ⬅️ AJOUT (si pas déjà)
 use App\Models\Utilisateur;
 use App\Models\CompteEpargne;  
 use App\Models\Concerns\PerimetreAgent;
@@ -63,7 +63,7 @@ class Demande extends Model
 
     public function produit(): BelongsTo
     {
-        return $this->belongsTo(ProduitDsa::class, 'produit_dsa_id');
+        return $this->belongsTo(Produit::class, 'produit_dsa_id');
     }
 
     public function historiques(): HasMany

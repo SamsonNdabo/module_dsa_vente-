@@ -71,96 +71,94 @@
         {{-- Campagnes → Objectifs → Zones →             --}}
         {{-- Produits → Partenaires → Règles KYC         --}}
         {{-- ═══════════════════════════════════════════ --}}
-        <div class="sidebar-section hidden" data-section="dsa">
-            <div class="text-[0.7rem] uppercase tracking-wider text-slate-400 font-bold px-3 py-2 mt-3">
-                DSA — Force de vente
-            </div>
+        {{-- ═══════════════════════════════════════════ --}}
+{{-- SECTION DSA — FORCE DE VENTE                --}}
+{{-- ═══════════════════════════════════════════ --}}
+<div class="sidebar-section hidden" data-section="dsa">
+    <div class="text-[0.7rem] uppercase tracking-wider text-slate-400 font-bold px-3 py-2 mt-3">
+        DSA — Force de vente
+    </div>
 
-            {{-- Force de vente --}}
-            <a href="{{ url('/agents') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('agents*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-user-tie w-5 text-center"></i>
-                <span>Agents DSA</span>
-            </a>
-            <a href="{{ url('/zones') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('zones*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-map-marked-alt w-5 text-center"></i>
-                <span>Zones</span>
-            </a>
+    {{-- Force de vente --}}
+    <a href="{{ url('/agents') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('agents*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-user-tie w-5 text-center"></i>
+        <span>Agents DSA</span>
+    </a>
+    <a href="{{ url('/zones') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('zones*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-map-marked-alt w-5 text-center"></i>
+        <span>Zones</span>
+    </a>
 
-            {{-- Parcours client --}}
-            <a href="{{ url('/clients-dsa') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('clients-dsa*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-user-friends w-5 text-center"></i>
-                <span>Clients DSA</span>
-            </a>
-            <a href="{{ url('/kyc-dossiers') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('kyc-dossiers*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-id-card w-5 text-center"></i>
-                <span>Dossiers KYC</span>
-            </a>
-            <a href="{{ url('/demandes') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('demandes*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-tasks w-5 text-center"></i>
-                <span>Demandes</span>
-            </a>
-            
-            <a href="{{ url('/activations-sim') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('activations-sim*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-sim-card w-5 text-center"></i>
-                <span>Activations SIM</span>
-            </a>
+    {{-- Parcours client --}}
+    <a href="{{ url('/clients-dsa') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('clients-dsa*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-user-friends w-5 text-center"></i>
+        <span>Clients DSA</span>
+    </a>
+    <a href="{{ url('/kyc-dossiers') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('kyc-dossiers*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-id-card w-5 text-center"></i>
+        <span>Dossiers KYC</span>
+    </a>
+    <a href="{{ url('/demandes') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('demandes*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-tasks w-5 text-center"></i>
+        <span>Demandes</span>
+    </a>
+    <a href="{{ url('/activations-sim') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('activations-sim*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-sim-card w-5 text-center"></i>
+        <span>Activations SIM</span>
+    </a>
 
-            {{-- 🆕 Souscription client --}}
-            <a href="{{ url('/souscriptions') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('souscriptions*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-shopping-basket w-5 text-center"></i>
-                <span>Souscription</span>
-            </a>
+    {{-- 🆕 Souscription client (wizard) --}}
+    <a href="{{ route('souscriptions.index') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('souscriptions') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-shopping-basket w-5 text-center"></i>
+        <span>Souscription</span>
+    </a>
 
-            {{-- Pilotage commercial --}}
-            <a href="{{ url('/livraisons') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('campagnes*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-bullhorn w-5 text-center"></i>
-                <span>Livraisons</span>
-            </a>
-            <!-- <a href="{{ url('/objectifs') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('objectifs*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-bullseye w-5 text-center"></i>
-                <span>Objectifs mesurables</span>
-            </a> -->
+    {{-- 🆕 Commandes DSA --}}
+    <a href="{{ route('dsa.commandes') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('dsa/commandes*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-shopping-cart w-5 text-center"></i>
+        <span>Commandes DSA</span>
+    </a>
 
-            {{-- Catalogue --}}
-            <!-- <a href="{{ url('/produits-dsa') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('produits-dsa*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-box-open w-5 text-center"></i>
-                <span>Produits DSA</span>
-            </a> -->
-            <a href="{{ url('/partenaires') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('partenaires*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-handshake w-5 text-center"></i>
-                <span>Partenaires</span>
-            </a>
+    {{-- 🆕 Livraisons DSA --}}
+    <a href="{{ route('dsa.livraisons') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('dsa/livraisons*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-truck w-5 text-center"></i>
+        <span>Livraisons DSA</span>
+    </a>
 
-            {{-- Configuration KYC --}}
-            <a href="{{ url('/regles-kyc') }}"
-               class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
-                      {{ request()->is('regles-kyc*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
-                <i class="fas fa-shield-alt w-5 text-center"></i>
-                <span>Règles KYC</span>
-            </a>
-        </div>
+    {{-- Catalogue --}}
+    <a href="{{ url('/partenaires') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('partenaires*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-handshake w-5 text-center"></i>
+        <span>Partenaires</span>
+    </a>
+
+    {{-- Configuration KYC --}}
+    <a href="{{ url('/regles-kyc') }}"
+       class="sidebar-link flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium mb-1 transition
+              {{ request()->is('regles-kyc*') ? 'bg-gradient-to-r from-indigo-600 to-indigo-800 text-white shadow-lg shadow-indigo-500/30' : 'hover:bg-white/5 hover:text-white' }}">
+        <i class="fas fa-shield-alt w-5 text-center"></i>
+        <span>Règles KYC</span>
+    </a>
+</div>
 
     </nav>
 

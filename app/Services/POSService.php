@@ -15,6 +15,7 @@ use App\Services\ImeiService;
 use App\Services\KelPayService;
 use App\Services\EcritureService;
 use App\Services\RemiseService;
+use App\Services\POSService;
 use App\Services\Campagne\CampagneOperationTracker;   // ← AJOUT
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;

@@ -32,7 +32,6 @@
     }
 
     const state = { type: 'STOCK', client: null, panier: [], produits: [] };
-    let simContext = null;
     let simFactureContext = null;
 
     const $  = s => document.querySelector(s);
@@ -240,7 +239,7 @@
             }
         }
 
-        // ⚠️ CARTE_SIM : renseignées APRÈS la vente via le modal dédié — pas de saisie ici
+        // CARTE_SIM : renseignées après la vente via le modal dédié — pas de saisie ici
         state.panier.push(item);
         renderPanier();
     }
@@ -257,10 +256,13 @@
             total += prix;
             const info = it.imeis ? 'IMEI: ' + it.imeis.join(', ') : '';
             const simInfo = p.exigence === 'CARTE_SIM' ? '<span class="text-blue-600">SIM à renseigner après la vente</span>' : '';
+            const badge = p.est_partenaire
+                ? '<span class="px-1.5 py-0.5 text-[10px] rounded bg-purple-100 text-purple-700">Partenaire</span>'
+                : '';
             return `
                 <div class="flex items-center justify-between p-3 bg-gray-50 rounded-lg">
                     <div>
-                        <div class="font-medium">${UI.escapeHtml(p.nom)} × ${it.quantite}</div>
+                        <div class="font-medium">${UI.escapeHtml(p.nom)} × ${it.quantite} ${badge}</div>
                         <div class="text-xs text-gray-500">${info} ${simInfo}</div>
                     </div>
                     <div class="flex items-center gap-3">
@@ -272,14 +274,13 @@
         }).join('');
         const totalEl = $('#panier-total');
         if (totalEl) totalEl.textContent = UI.formatMoney(total);
+        afficherHintModeExecution();
     }
 
-    /* ═══ MODE EXÉCUTION → afficher/masquer livraison ═══ */
+    /* ═══ MODE EXÉCUTION → afficher/masquer livraison + hint ═══ */
     function initModeExecution() {
         const radios = document.querySelectorAll('input[name="mode_execution"]');
-        radios.forEach(r => {
-            r.addEventListener('change', () => toggleLivraison());
-        });
+        radios.forEach(r => r.addEventListener('change', () => { toggleLivraison(); afficherHintModeExecution(); }));
         toggleLivraison();
     }
 
@@ -290,6 +291,40 @@
 
         const estCommande = mode === 'COMMANDE';
         wrapper.classList.toggle('hidden', !estCommande);
+
+        if (estCommande) {
+            // Pré-remplir la date par défaut (demain) si vide.
+            const d = $('#date_livraison_souhaitee');
+            if (d && !d.value) {
+                const tom = new Date(); tom.setDate(tom.getDate() + 1);
+                d.value = tom.toISOString().slice(0, 10);
+                d.min = new Date().toISOString().slice(0, 10);
+            }
+        }
+    }
+
+    function afficherHintModeExecution() {
+        const hint = $('#mode-execution-hint');
+        if (!hint) return;
+        const mode = document.querySelector('input[name="mode_execution"]:checked')?.value;
+        if (mode !== 'COMMANDE' || !state.panier.length) { hint.classList.add('hidden'); return; }
+
+        // Comptage des partenaires distincts
+        const partenaires = new Set(state.panier.filter(i => i.id_partenaire).map(i => String(i.id_partenaire)));
+        const aStandard = state.panier.some(i => !i.id_partenaire);
+        const nbCommandes = (aStandard ? 1 : 0) + partenaires.size;
+
+        hint.classList.remove('hidden');
+        if (nbCommandes > 1) {
+            hint.innerHTML = `<i class="fas fa-info-circle text-indigo-600 mr-1"></i>
+                Votre panier sera scindé en <b>${nbCommandes} commandes distinctes</b> :
+                ${aStandard ? '1 commande standard (STAREHE)' : ''}
+                ${partenaires.size ? ' + ' + partenaires.size + ' commande(s) partenaire(s)' : ''}.
+                Une commande ne mélange jamais plusieurs partenaires ni STAREHE + partenaire.`;
+        } else {
+            hint.innerHTML = `<i class="fas fa-info-circle text-indigo-600 mr-1"></i>
+                Une commande sera créée avec ses occurrences et sa livraison.`;
+        }
     }
 
     /* ═══ SOUMISSION ═══ */
@@ -319,13 +354,19 @@
                     notes: $('#notes')?.value || undefined,
                 };
 
-                // ⚠️ Si COMMANDE → envoyer les champs livraison
+                // Si COMMANDE → envoyer les champs livraison / récurrence
                 if (modeExecution === 'COMMANDE') {
                     const modeLivraison = $('#mode_livraison')?.value || 'DOMICILE';
                     const adresse = $('#adresse_livraison')?.value?.trim();
+                    const dateSouhaitee = $('#date_livraison_souhaitee')?.value;
 
                     if (['DOMICILE', 'POINT_RELAIS'].includes(modeLivraison) && !adresse) {
                         toast('danger', 'Adresse de livraison obligatoire pour ce mode.');
+                        setLoading(btn, false);
+                        return;
+                    }
+                    if (!dateSouhaitee) {
+                        toast('danger', 'La date de livraison souhaitée est obligatoire pour une commande.');
                         setLoading(btn, false);
                         return;
                     }
@@ -333,11 +374,17 @@
                     payload.mode_livraison = modeLivraison;
                     payload.adresse_livraison = adresse || undefined;
                     payload.telephone_livraison = $('#telephone_livraison')?.value?.trim() || undefined;
-                    payload.date_livraison_souhaitee = $('#date_livraison_souhaitee')?.value || undefined;
+                    payload.date_livraison_souhaitee = dateSouhaitee;
                     payload.est_recurrente = $('#est_recurrente')?.checked || false;
 
                     if (payload.est_recurrente) {
-                        payload.recurrence_type = $('#recurrence_type')?.value || undefined;
+                        const typeRec = $('#recurrence_type')?.value;
+                        if (!typeRec || typeRec === 'AUCUNE') {
+                            toast('danger', 'Choisir un type de récurrence.');
+                            setLoading(btn, false);
+                            return;
+                        }
+                        payload.recurrence_type = typeRec;
                         payload.recurrence_intervalle = parseInt($('#recurrence_intervalle')?.value || 1, 10);
                         payload.recurrence_date_fin = $('#recurrence_date_fin')?.value || undefined;
                         payload.recurrence_nb_occurrences = parseInt($('#recurrence_nb_occurrences')?.value || 0, 10) || undefined;
@@ -382,6 +429,7 @@
         let html = '<h3 class="text-lg font-bold text-gray-900 mb-3"><i class="fas fa-check-circle text-emerald-500 mr-2"></i>Souscription enregistrée</h3>';
 
         if (data.type === 'VENTE') {
+            // ─── Ventes : boutons Finaliser + SIM (circuit inchangé) ───
             if (data.facture_id) {
                 html += `<div class="p-3 bg-indigo-50 rounded-lg mb-3">
                     <div class="text-sm font-semibold text-indigo-700">Facture caisse</div>
@@ -417,23 +465,49 @@
                 </div>`;
             });
         } else if (data.type === 'COMMANDE') {
-            if (data.commande_id) {
-                html += `<div class="p-3 bg-amber-50 rounded-lg mb-3">
-                    <div class="text-sm font-semibold text-amber-700">Commande créée</div>
-                    <div class="font-mono text-sm mt-1">${UI.escapeHtml(data.commande_ref)}</div>
-                    <div class="text-sm mt-1">Total : <b>${UI.formatMoney(data.total_commandes)}</b></div>
-                    <div class="text-xs text-gray-600 mt-2">
-                        <i class="fas fa-truck mr-1"></i>
-                        Une livraison a été créée automatiquement. Suivez-la dans <a href="/livraisons" class="text-indigo-600 underline">Livraisons</a>.
+            // ─── Commandes : pas de « Finaliser » ici, paiement occurrence par occurrence ───
+            html += `<div class="p-3 bg-amber-50 border border-amber-200 rounded-lg mb-3 text-sm text-amber-800">
+                <i class="fas fa-info-circle mr-1"></i>
+                <b>${(data.commandes || []).length + (data.commandes_hors_caisse || []).length} commande(s)</b> créée(s).
+                Le paiement se fait <b>occurrence par occurrence</b> depuis la page
+                <a href="/commandes" class="underline font-semibold">Commandes DSA</a>.
+                Une <b>livraison</b> a été créée pour chaque occurrence.
+            </div>`;
+
+            const renderCarte = (c, horsCaisse) => `
+                <div class="p-3 ${horsCaisse ? 'bg-purple-50 border-purple-200' : 'bg-indigo-50 border-indigo-200'} border rounded-lg mb-3">
+                    <div class="flex items-start justify-between gap-3 flex-wrap">
+                        <div>
+                            <div class="text-sm font-semibold ${horsCaisse ? 'text-purple-700' : 'text-indigo-700'}">
+                                ${horsCaisse ? 'Commande partenaire (hors-caisse)' : 'Commande standard (caisse)'}
+                            </div>
+                            <div class="font-mono text-sm mt-1">${UI.escapeHtml(c.commande_ref)}</div>
+                            <div class="text-xs text-gray-600 mt-1">
+                                Succursale #${c.succursale_id} · ${c.occurrences} occurrence(s)
+                                · <b>${UI.formatMoney(c.montant_total)}</b>
+                            </div>
+                            ${c.date_livraison_souhaitee ? `<div class="text-xs text-gray-600">Livraison souhaitée : ${UI.escapeHtml(c.date_livraison_souhaitee)}</div>` : ''}
+                            ${c.est_recurrente ? `<div class="text-xs text-gray-600">🔄 Récurrente${c.recurrence_nb_occurrences ? ' · ' + c.recurrence_nb_occurrences + ' fois' : ''}${c.recurrence_date_fin ? ' · jusqu\'au ' + c.recurrence_date_fin : ''}</div>` : ''}
+                        </div>
+                        <div class="flex gap-2 flex-wrap">
+                            <a href="/commandes/${c.commande_id}" class="px-3 py-1.5 text-sm bg-amber-600 text-white rounded hover:bg-amber-700">
+                                <i class="fas fa-eye mr-1"></i> Ouvrir
+                            </a>
+                            <a href="/commandes/${c.commande_id}/payer" class="px-3 py-1.5 text-sm bg-emerald-600 text-white rounded hover:bg-emerald-700">
+                                <i class="fas fa-cash-register mr-1"></i> Payer
+                            </a>
+                        </div>
                     </div>
-                </div>`;
-            }
-            (data.commandes_hors_caisse || []).forEach(c => {
-                html += `<div class="p-3 bg-purple-50 rounded-lg mb-3">
-                    <div class="text-sm font-semibold text-purple-700">Commande partenaire</div>
-                    <div class="font-mono text-sm mt-1">${UI.escapeHtml(c.commande_ref)}</div>
-                </div>`;
-            });
+                    ${(c.lignes || []).length ? `
+                        <ul class="mt-2 text-xs text-gray-700 list-disc list-inside">
+                            ${c.lignes.map(l => `<li>${UI.escapeHtml(l.produit)} × ${l.quantite} — ${UI.formatMoney(l.prix * l.quantite)}</li>`).join('')}
+                        </ul>
+                    ` : ''}
+                </div>
+            `;
+
+            (data.commandes || []).forEach(c => { html += renderCarte(c, false); });
+            (data.commandes_hors_caisse || []).forEach(c => { html += renderCarte(c, true); });
         } else {
             html += `<div class="p-3 bg-emerald-50 rounded-lg">
                 <div class="text-sm font-semibold text-emerald-700">${UI.escapeHtml(data.message || 'Compte épargne')}</div>
@@ -452,7 +526,7 @@
         });
     }
 
-    /* ═══ FINALISER ═══ */
+    /* ═══ FINALISER (VENTES UNIQUEMENT) ═══ */
     function ouvrirFinaliser(id, ref, circ) {
         $('#finaliser-facture-id').value = id;
         $('#finaliser-facture-ref').textContent = ref;
@@ -489,7 +563,7 @@
         }
     }
 
-    /* ═══ MODAL SIM FACTURE ═══ */
+    /* ═══ MODAL SIM FACTURE (inchangé) ═══ */
     async function ouvrirModalSimFacture(factureId) {
         const m = $('#sim-facture-modal');
         if (!m) return;
@@ -677,7 +751,6 @@
     function fermerModalSim() {
         const m = $('#sim-modal');
         if (m) { m.classList.add('hidden'); m.classList.remove('flex'); }
-        simContext = null;
     }
 
     if (document.readyState === 'loading') {

@@ -2,7 +2,7 @@
 
 namespace App\Services\Client_Kyc;
 
-use App\Models\Agent\AgentDsa;
+use App\Models\AgentDsa;
 use App\Models\Client;         // ← CHANGÉ
 use App\Models\Kyc\Demande;
 use App\Models\Kyc\KycDossier;

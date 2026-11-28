@@ -321,10 +321,14 @@ class Utilisateur extends Authenticatable
         return $this->hasMany(SessionUtilisateur::class, 'utilisateur_id');
     }
 
-        public function agentDsa()
-        {
-            return $this->hasOne(\App\Models\AgentDsa::class, 'utilisateur_id');
-        }
+    /**
+     * Agent DSA lié à l'utilisateur
+     */
+    public function agentDsa()
+    {
+        return $this->hasOne(AgentDsa::class, 'utilisateur_id');
+    }
+
     // ============================================================
     // ATTRIBUTS
     // ============================================================
@@ -382,8 +386,17 @@ class Utilisateur extends Authenticatable
         return $this->date_derniere_connexion;
     }
 
+    /**
+     *  CORRECTION : Vérifie si la relation est chargée pour éviter le lazy loading
+     */
     public function getPermissionsListeAttribute()
     {
+        // Si la relation n'est pas chargée, on renvoie une collection vide.
+        // Cela évite que Laravel tente de faire une requête SQL en mode "Lazy Loading interdit".
+        if (!$this->relationLoaded('role')) {
+            return collect();
+        }
+        
         return $this->role ? $this->role->permissions->pluck('permission_code') : collect();
     }
 
@@ -443,10 +456,11 @@ class Utilisateur extends Authenticatable
     /**
      * Nombre d'écritures en attente de validation
      */
-          public function getNombreEcrituresEnAttenteAttribute()
+    public function getNombreEcrituresEnAttenteAttribute()
     {
         return $this->ecrituresComptables()->count();
     }
+    
     // ============================================================
     // SCOPES
     // ============================================================
@@ -679,9 +693,6 @@ class Utilisateur extends Authenticatable
     // 2FA - EMAIL (VERSION CACHE)
     // ============================================================
 
-    /**
-     * Activer le 2FA par email
-     */
     public function activer2FAEmail(): void
     {
         $this->two_factor_email_enabled = true;
@@ -690,9 +701,6 @@ class Utilisateur extends Authenticatable
         $this->logAudit('2FA_EMAIL_ACTIVEE', null, null);
     }
 
-    /**
-     * Désactiver le 2FA par email
-     */
     public function desactiver2FAEmail(): void
     {
         $this->two_factor_email_enabled = false;
@@ -703,9 +711,6 @@ class Utilisateur extends Authenticatable
         $this->logAudit('2FA_EMAIL_DESACTIVEE', null, null);
     }
 
-    /**
-     * Générer et envoyer un code 2FA par email
-     */
     public function genererEtEnvoyerCode2FAEmail()
     {
         // Générer un code à 6 chiffres
@@ -737,9 +742,6 @@ class Utilisateur extends Authenticatable
         return true;
     }
 
-    /**
-     * Vérifier le code 2FA email
-     */
     public function verifierCode2FAEmail($code): bool
     {
         $cached = Cache::get('2fa_email_' . $this->id);

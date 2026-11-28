@@ -8,6 +8,7 @@ use App\Models\Campagne\CampagneAgentStock;
 use App\Models\Campagne\CampagneOperation;
 use App\Models\Campagne\CommissionGeneree;
 use App\Services\Campagne\CampagneService;
+use App\Services\Campagne\CampagneExportService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Log;
@@ -15,7 +16,10 @@ use Illuminate\Validation\ValidationException;
 
 class CampagneController extends Controller
 {
-    public function __construct(private CampagneService $service) {}
+    public function __construct(
+        private CampagneService $service,
+        private CampagneExportService $exportService
+    ) {}
 
     // ============================================================
     // CRUD
@@ -56,6 +60,7 @@ class CampagneController extends Controller
     // ============================================================
     // STORE
     // ============================================================
+
     public function store(Request $request)
     {
         Log::info('Campagne payload (store):', $request->all());
@@ -85,12 +90,12 @@ class CampagneController extends Controller
     }
 
     // ============================================================
-    // SHOW (CORRIGÉ DÉFINITIVEMENT)
+    // SHOW
     // ============================================================
+
     public function show(Request $request, Campagne $campagne)
     {
         try {
-            // 1. Chargement des relations de base
             $campagne->load([
                 'partenaire',
                 'zones' => function ($query) {
@@ -100,7 +105,7 @@ class CampagneController extends Controller
                     $query->withPivot(
                         'objectif_quantite',
                         'objectif_montant',
-                        'objectifs', // ✅ JSON
+                        'objectifs',
                         'prix_special',
                         'offre_speciale',
                         'valeur_offre'
@@ -108,7 +113,7 @@ class CampagneController extends Controller
                 },
                 'agents' => function ($query) {
                     $query->withPivot(
-                        'id', // ✅ On a besoin de l'ID du pivot
+                        'id',
                         'id_zone',
                         'id_superviseur',
                         'date_debut_affectation',
@@ -122,7 +127,6 @@ class CampagneController extends Controller
                 'regles',
             ]);
 
-            // 2. Chargement manuel des stocks (car la relation n'existe pas sur AgentDsa)
             $affectationIds = $campagne->agents->pluck('pivot.id')->filter();
 
             $stocks = CampagneAgentStock::whereIn('id_campagne_agent', $affectationIds)
@@ -130,15 +134,13 @@ class CampagneController extends Controller
                 ->get()
                 ->groupBy('id_campagne_agent');
 
-            // 3. Injection des stocks dans le pivot de chaque agent
             foreach ($campagne->agents as $agent) {
                 $agent->pivot->stocks = $stocks->get($agent->pivot->id, collect());
             }
 
-            // 4. Formatage des dates
             $campagneArray = $campagne->toArray();
-            $campagneArray['date_debut'] = $campagne->date_debut->format('d/m/Y');
-            $campagneArray['date_fin']   = $campagne->date_fin->format('d/m/Y');
+            $campagneArray['date_debut_formatee'] = $campagne->date_debut->format('d/m/Y');
+            $campagneArray['date_fin_formatee']   = $campagne->date_fin->format('d/m/Y');
 
             return response()->json([
                 'campagne'              => $campagneArray,
@@ -171,6 +173,7 @@ class CampagneController extends Controller
     // ============================================================
     // UPDATE
     // ============================================================
+
     public function update(Request $request, Campagne $campagne)
     {
         Log::info('Campagne payload (update):', [
@@ -213,53 +216,57 @@ class CampagneController extends Controller
     // CYCLE DE VIE
     // ============================================================
 
-    public function valider(Request $request, Campagne $campagne)
+    public function changerStatut(Request $request, Campagne $campagne)
     {
-        try {
-            $this->service->validerCampagne($campagne, Auth::user());
-            return $this->reponse($request, 'Campagne validée.', $campagne);
-        } catch (\Exception $e) {
-            return $this->erreur($request, $e->getMessage());
-        }
-    }
+        $request->validate([
+            'statut' => 'required|in:BROUILLON,PLANIFIEE,ACTIVE,EN_PAUSE,CLOTUREE,ANNULEE,ARCHIVEE',
+        ]);
 
-    public function activer(Request $request, Campagne $campagne)
-    {
         try {
-            $this->service->activerCampagne($campagne);
-            return $this->reponse($request, 'Campagne activée.', $campagne);
-        } catch (\Exception $e) {
-            return $this->erreur($request, $e->getMessage());
-        }
-    }
+            $nouveauStatut = $request->statut;
 
-    public function pause(Request $request, Campagne $campagne)
-    {
-        try {
-            $this->service->mettreEnPause($campagne);
-            return $this->reponse($request, 'Campagne mise en pause.', $campagne);
-        } catch (\Exception $e) {
-            return $this->erreur($request, $e->getMessage());
-        }
-    }
+            switch ($nouveauStatut) {
+                case 'PLANIFIEE':
+                    $this->service->validerCampagne($campagne, Auth::user());
+                    break;
+                case 'ACTIVE':
+                    if ($campagne->statut === 'EN_PAUSE') {
+                        $this->service->reprendreCampagne($campagne);
+                    } else {
+                        $this->service->activerCampagne($campagne);
+                    }
+                    break;
+                case 'EN_PAUSE':
+                    $this->service->mettreEnPause($campagne);
+                    break;
+                case 'CLOTUREE':
+                    $this->service->cloturerCampagne($campagne);
+                    break;
+                case 'ANNULEE':
+                    $this->service->annulerCampagne($campagne);
+                    break;
+                case 'ARCHIVEE':
+                    $this->service->archiverCampagne($campagne);
+                    break;
+                case 'BROUILLON':
+                    Log::warning('Campagne retournée au BROUILLON', [
+                        'campagne_id'   => $campagne->id,
+                        'ancien_statut' => $campagne->statut,
+                        'par_user'      => Auth::id(),
+                    ]);
+                    $campagne->update(['statut' => 'BROUILLON']);
+                    break;
+                default:
+                    throw new \Exception("Statut non reconnu.");
+            }
 
-    public function reprendre(Request $request, Campagne $campagne)
-    {
-        try {
-            $this->service->reprendreCampagne($campagne);
-            return $this->reponse($request, 'Campagne reprise.', $campagne);
-        } catch (\Exception $e) {
-            return $this->erreur($request, $e->getMessage());
-        }
-    }
+            return response()->json([
+                'message'  => "Statut mis à jour en {$nouveauStatut}.",
+                'campagne' => $campagne->fresh(),
+            ]);
 
-    public function cloturer(Request $request, Campagne $campagne)
-    {
-        try {
-            $this->service->cloturerCampagne($campagne);
-            return $this->reponse($request, 'Campagne clôturée.', $campagne);
         } catch (\Exception $e) {
-            return $this->erreur($request, $e->getMessage());
+            return response()->json(['error' => $e->getMessage()], 422);
         }
     }
 
@@ -376,9 +383,62 @@ class CampagneController extends Controller
         return response()->json($this->service->classementAgents($campagne->id, $limit));
     }
 
+    // ============================================================
+    // ✨ RAPPORT COMPLET
+    // ============================================================
+
+    /**
+     * GET /api/campagnes/{campagne}/rapport
+     */
+    public function rapport(Request $request, Campagne $campagne)
+    {
+        try {
+            $rapport = $this->exportService->construireRapport($campagne->id);
+            return response()->json($rapport);
+        } catch (\Exception $e) {
+            Log::error('Erreur génération rapport campagne:', [
+                'campagne_id' => $campagne->id,
+                'message'     => $e->getMessage(),
+                'trace'       => $e->getTraceAsString(),
+            ]);
+            return response()->json(['error' => $e->getMessage()], 500);
+        }
+    }
+
+    // ============================================================
+    // ✨ EXPORT EXCEL
+    // ============================================================
+
+    /**
+     * GET /api/campagnes/{campagne}/export?format=xlsx|json
+     */
     public function export(Request $request, Campagne $campagne)
     {
-        return response()->json(['message' => 'L\'export sera disponible prochainement.'], 200);
+        $format = $request->input('format', 'xlsx');
+
+        if (!in_array($format, ['xlsx', 'json'])) {
+            return response()->json(['error' => 'Format non supporté.'], 422);
+        }
+
+        try {
+            if ($format === 'json') {
+                return response()->json([
+                    'message'  => 'Données du rapport',
+                    'rapport'  => $this->exportService->construireRapport($campagne->id),
+                ]);
+            }
+
+            return $this->exportService->exporterExcel($campagne);
+
+        } catch (\Exception $e) {
+            Log::error('Erreur export campagne:', [
+                'campagne_id' => $campagne->id,
+                'format'      => $format,
+                'message'     => $e->getMessage(),
+                'trace'       => $e->getTraceAsString(),
+            ]);
+            return response()->json(['error' => $e->getMessage()], 500);
+        }
     }
 
     // ============================================================
@@ -389,7 +449,7 @@ class CampagneController extends Controller
     {
         $data = $request->validate([
             'id_campagne'          => 'required|exists:campagnes,id',
-            'type_operation'       => 'required|in:VENTE,TRANSACTION_EPARGNE,KYC,VISITE,COMMANDE,CREATION_CLIENT,PLAINTE,SUGGESTION',
+            'type_operation'       => 'required|in:VENTE,VISITE,CREATION_CLIENT,PLAINTE,SUGGESTION,COLLECTE_EPARGNE',
             'id_operation_source'  => 'required|string|max:100',
             'id_agent'             => 'required|exists:agents_dsa,id',
             'id_produit'           => 'nullable|exists:produit,id',
@@ -498,8 +558,9 @@ class CampagneController extends Controller
     }
 
     // ============================================================
-    // RÈGLES CENTRALISÉES (store + update)
+    // RÈGLES DE VALIDATION CENTRALISÉES
     // ============================================================
+
     private function reglesValidation(bool $isUpdate = false, ?Campagne $campagne = null): array
     {
         $sometimes = $isUpdate ? 'sometimes|' : '';
@@ -522,7 +583,7 @@ class CampagneController extends Controller
             // --- PRODUITS ---
             'produits'                      => 'nullable|array',
             'produits.*.id_produit'         => 'required|exists:produit,id',
-            'produits.*.objectifs'          => 'nullable|array', 
+            'produits.*.objectifs'          => 'nullable|array',
             'produits.*.objectif_quantite'  => 'nullable|integer|min:0',
             'produits.*.objectif_montant'   => 'nullable|numeric|min:0',
             'produits.*.objectif_client'    => 'nullable|integer|min:0',
@@ -544,10 +605,10 @@ class CampagneController extends Controller
             'agents.*.id_zone'        => 'required|exists:zones,id',
             'agents.*.id_superviseur' => 'nullable|exists:utilisateurs,id',
 
-            // --- STOCKS (OBJECTIFS AGENTS) ---
+            // --- STOCKS ---
             'agents.*.stocks'                      => 'nullable|array',
             'agents.*.stocks.*.id_produit'         => 'required|exists:produit,id',
-            'agents.*.stocks.*.objectifs'          => 'nullable|array', 
+            'agents.*.stocks.*.objectifs'          => 'nullable|array',
             'agents.*.stocks.*.quantite_remise'    => 'nullable|integer|min:0',
             'agents.*.stocks.*.objectif_quantite'  => 'nullable|integer|min:0',
             'agents.*.stocks.*.objectif_client'    => 'nullable|integer|min:0',

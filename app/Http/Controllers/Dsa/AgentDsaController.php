@@ -21,23 +21,21 @@ class AgentDsaController extends Controller
 
         $agents = AgentDsa::visiblePour($request->user())
             ->with([
-                // ✅ nom, prénom, email, téléphone vivent dans Utilisateur
-                'utilisateur:id,nom_complet,email,telephone,nom_utilisateur,photo_profil',
+                'utilisateur:id,nom_complet,email,telephone,nom_utilisateur,photo_profil,preferences',
                 'zone:id,code,nom',
             ])
             ->when($request->filled('statut'), fn ($q) => $q->where('statut', $request->string('statut')))
             ->when($request->filled('zone_id'), fn ($q) => $q->where('zone_id', $request->integer('zone_id')))
             ->when($request->filled('q'), function ($q) use ($request) {
-                // ✅ Recherche sur code agent + champs Utilisateur
                 $t = '%' . $request->string('q') . '%';
                 $q->where(function ($w) use ($t) {
                     $w->where('code', 'like', $t)
-                      ->orWhereHas('utilisateur', function ($u) use ($t) {
-                          $u->where('nom_complet', 'like', $t)
-                            ->orWhere('email', 'like', $t)
-                            ->orWhere('telephone', 'like', $t)
-                            ->orWhere('nom_utilisateur', 'like', $t);
-                      });
+                        ->orWhereHas('utilisateur', function ($u) use ($t) {
+                            $u->where('nom_complet', 'like', $t)
+                                ->orWhere('email', 'like', $t)
+                                ->orWhere('telephone', 'like', $t)
+                                ->orWhere('nom_utilisateur', 'like', $t);
+                        });
                 });
             })
             ->latest('id')
@@ -50,12 +48,10 @@ class AgentDsaController extends Controller
     {
         $data = $request->validated();
 
-        // ✅ photo → Utilisateur.photo_profil (via le service)
         if ($request->hasFile('photo')) {
             $data['photo_path'] = $request->file('photo')->store('dsa/agents/photos', 'public');
         }
 
-        // ✅ pièce d'identité → reste dans AgentDsa
         if ($request->hasFile('piece_identite_fichier')) {
             $data['piece_identite_fichier'] = $request->file('piece_identite_fichier')
                 ->store('dsa/agents/pieces', 'local');
@@ -96,9 +92,8 @@ class AgentDsaController extends Controller
 
         $userId = $agent->utilisateur_id;
 
-        // ✅ On valide les champs personnels (Utilisateur) ET les champs métier (AgentDsa)
         $data = $request->validate([
-            // --- Données personnelles → Utilisateur
+            // --- Données personnelles
             'prenom'    => 'sometimes|string|max:100',
             'nom'       => 'sometimes|string|max:100',
             'sexe'      => 'sometimes|in:M,F',
@@ -155,15 +150,54 @@ class AgentDsaController extends Controller
         ]);
 
         return new AgentDsaResource(
-            $this->service->affecter($agent, $data['zone_id'], $request->user())
+            $this->service->affecter($agent, (int) $data['zone_id'], $request->user())
         );
+    }
+
+    public function affecterMultiple(Request $request, ?int $id = null)
+    {
+        $this->exiger($request, 'dsa.agents.manage');
+
+        $data = $request->validate([
+            'zone_id'     => 'required|integer|exists:zones,id',
+            'agent_ids'   => 'nullable|array|min:1',
+            'agent_ids.*' => 'integer|exists:agents_dsa,id',
+            'agent_id'    => 'nullable|integer|exists:agents_dsa,id',
+        ]);
+
+        $ids = $data['agent_ids']
+            ?? array_filter([$data['agent_id'] ?? $id]);
+
+        if (empty($ids)) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Veuillez sélectionner au moins un agent.',
+            ], 422);
+        }
+
+        $visibleCount = AgentDsa::visiblePour($request->user())
+            ->whereIn('id', $ids)
+            ->count();
+
+        if ($visibleCount !== count(array_unique($ids))) {
+            abort(403, 'Action non autorisée sur un ou plusieurs agents sélectionnés.');
+        }
+
+        $agents = $this->service->affecterMultiple($ids, (int) $data['zone_id'], $request->user());
+
+        return response()->json([
+            'success' => true,
+            'message' => count($agents) > 1
+                ? count($agents) . ' agents affectés avec succès.'
+                : 'Agent affecté avec succès.',
+            'data'    => AgentDsaResource::collection($agents),
+        ]);
     }
 
     public function options(Request $request)
     {
         $this->exiger($request, 'dsa.agents.view', allowSuperAdmin: true);
 
-        // ✅ On joint Utilisateur pour récupérer nom_complet (pas de doublon dans AgentDsa)
         $agents = AgentDsa::query()
             ->with('utilisateur:id,nom_complet,nom_utilisateur,email')
             ->select('id', 'code', 'utilisateur_id', 'statut')
@@ -176,7 +210,6 @@ class AgentDsaController extends Controller
             ->map(fn (AgentDsa $a) => [
                 'id'          => $a->id,
                 'code'        => $a->code,
-                // ✅ Récupéré depuis Utilisateur
                 'nom_complet' => $a->utilisateur?->nom_complet ?? 'Inconnu',
                 'statut'      => $a->statut instanceof AgentStatut ? $a->statut->value : $a->statut,
             ]);

@@ -9,7 +9,7 @@ use Illuminate\Support\Facades\Log;
 use App\Models\Utilisateur;
 use Symfony\Component\HttpFoundation\Response;
 
-class CheckPosCookie
+class CheckCaisseAccess
 {
     public function handle(Request $request, Closure $next): Response
     {
@@ -17,7 +17,7 @@ class CheckPosCookie
         $sessionId = $request->cookie('pos_session');
 
         Log::info('POS-AUTH: Cookies reçus', [
-            'pos_session' => $request->cookie('pos_session') ? 'OK' : 'ABSENT',
+            'pos_session' => $request->cookie('pos_session') ? 'OK' : 'ABSENT', 
             'laravel_session' => $request->cookie('laravel_session') ? 'OK' : 'ABSENT',
         ]);
 

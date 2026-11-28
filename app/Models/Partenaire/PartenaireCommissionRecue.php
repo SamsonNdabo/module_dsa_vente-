@@ -6,7 +6,6 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use App\Models\Campagne\Campagne;
-use App\Models\Partenaire\Partenaire;
 
 class PartenaireCommissionRecue extends Model
 {
@@ -21,7 +20,7 @@ class PartenaireCommissionRecue extends Model
         'periode_fin',
         'montant_theorique',
         'montant_confirme',
-        'statut',
+        'statut', // Ex: EN_ATTENTE, RAPPROCHE, LITIGE
         'date_rapprochement',
         'commentaire',
     ];
@@ -32,8 +31,15 @@ class PartenaireCommissionRecue extends Model
         'date_rapprochement' => 'datetime',
         'montant_theorique' => 'decimal:2',
         'montant_confirme' => 'decimal:2',
-        'ecart' => 'decimal:2',
     ];
+
+
+    protected $appends = ['ecart'];
+
+    public function getEcartAttribute()
+    {
+        return (float) $this->montant_theorique - (float) $this->montant_confirme;
+    }
 
     // --- RELATIONS ---
 

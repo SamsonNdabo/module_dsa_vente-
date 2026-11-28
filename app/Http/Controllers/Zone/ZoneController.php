@@ -1,6 +1,6 @@
 <?php
 
-namespace App\Http\Controllers\Dsa;
+namespace App\Http\Controllers\Zone;
 
 use App\Http\Controllers\Controller;
 use App\Models\Role;
@@ -16,18 +16,10 @@ class ZoneController extends Controller
 
     public function index(Request $request)
     {
-        $this->exiger($request, 'dsa.zones.view');
-
-        $query = Zone::with(['superviseur:id,nom_complet,email', 'succursale:id,nom'])
+        $query = Zone::visiblePour($request->user())
+            ->with(['superviseur:id,nom_complet,email', 'succursale:id,nom'])
             ->withCount('agentsDsa')
-            ->when($request->filled('q'), function ($q) use ($request) {
-                $t = '%'.$request->string('q').'%';
-
-                $q->where(fn ($w) => $w->where('code', 'like', $t)
-                    ->orWhere('nom', 'like', $t)
-                    ->orWhere('ville', 'like', $t)
-                    ->orWhere('region', 'like', $t));
-            })
+            ->when($request->filled('q'), fn ($q) => $q->recherche($request->string('q')))
             ->when($request->filled('actif'), fn ($q) => $q->where('actif', $request->boolean('actif')))
             ->orderBy('nom');
 
@@ -37,14 +29,8 @@ class ZoneController extends Controller
         ]);
     }
 
-    /**
-     * Étape 1 : le superviseur est choisi dans le formulaire ; la succursale de la zone est reprise
-     * automatiquement de ce superviseur (un succursale_id envoyé par le client est ignoré).
-     */
     public function store(Request $request)
     {
-        $this->exiger($request, 'dsa.zones.manage');
-
         $zone = $this->service->creer($this->validateZone($request), $request->user());
 
         return response()->json(['success' => true, 'message' => 'Zone créée', 'data' => $zone], 201);
@@ -52,14 +38,13 @@ class ZoneController extends Controller
 
     public function show(Request $request, int $id)
     {
-        $this->exiger($request, 'dsa.zones.view');
-
-        $zone = Zone::with([
-            'superviseur:id,nom_complet,email',
-            'succursale:id,nom',
-            'agentsDsa:id,code,utilisateur_id,zone_id,statut',
-            'agentsDsa.utilisateur:id,nom_complet,email,telephone',
-        ])
+        $zone = Zone::visiblePour($request->user())
+            ->with([
+                'superviseur:id,nom_complet,email',
+                'succursale:id,nom',
+                'agentsDsa:id,code,utilisateur_id,zone_id,statut',
+                'agentsDsa.utilisateur:id,nom_complet,email,telephone',
+            ])
             ->withCount('agentsDsa')
             ->findOrFail($id);
 
@@ -68,9 +53,7 @@ class ZoneController extends Controller
 
     public function update(Request $request, int $id)
     {
-        $this->exiger($request, 'dsa.zones.manage');
-
-        $zone = Zone::findOrFail($id);
+        $zone = Zone::visiblePour($request->user())->findOrFail($id);
 
         return response()->json([
             'success' => true,
@@ -81,44 +64,36 @@ class ZoneController extends Controller
 
     public function destroy(Request $request, int $id)
     {
-        $this->exiger($request, 'dsa.zones.manage');
-
-        $this->service->supprimer(Zone::findOrFail($id), $request->user());
+        $zone = Zone::visiblePour($request->user())->findOrFail($id);
+        $this->service->supprimer($zone, $request->user());
 
         return response()->json(['success' => true, 'message' => 'Zone supprimée']);
     }
 
-    /**
-     * Liste pour le formulaire d'AGENT : chaque zone avec sa succursale
-     * (« Zone : Centre-ville — Succursale : Goma » : c'est la succursale que recevra le compte POS de l'agent).
-     */
     public function options(Request $request)
     {
-        $this->exiger($request, 'dsa.zones.view');
-
         return response()->json([
             'success' => true,
-            'data' => Zone::where('actif', true)
+            'data' => Zone::visiblePour($request->user())
+                ->actives()
                 ->with('succursale:id,nom')
                 ->orderBy('nom')
                 ->get(['id', 'code', 'nom', 'region', 'ville', 'succursale_id']),
         ]);
     }
 
-    /**
-     * Liste pour le formulaire de ZONE : chaque superviseur avec sa succursale
-     * (« Superviseur : Jean — Succursale : Goma » : c'est la succursale que recevra la zone).
-     * ?tous=1 : tous les utilisateurs actifs, pas seulement le rôle SUPERVISEUR_DSA.
-     */
     public function superviseurs(Request $request)
     {
-        $this->exiger($request, 'dsa.zones.view');
-
-        $roleIds = Role::where('code', 'CHEF_AGENCE')->pluck('id');
+        $user = $request->user();
+        $roleIds = Role::whereIn('code', ['CHEF_AGENCE','SUPERVISEUR_DSA'])->pluck('id');
 
         $superviseurs = Utilisateur::query()
             ->where('statut', 'ACTIF')
             ->when(! $request->boolean('tous'), fn ($q) => $q->whereIn('role_id', $roleIds))
+            ->when(
+                $user->role?->code !== 'SUPER_ADMIN' && $user->succursale_id,
+                fn ($q) => $q->where('succursale_id', $user->succursale_id)
+            )
             ->with('succursale:id,nom')
             ->orderBy('nom_complet')
             ->get(['id', 'nom_complet', 'email', 'succursale_id']);
@@ -131,12 +106,11 @@ class ZoneController extends Controller
                 'email' => $u->email,
                 'succursale_id' => $u->succursale_id,
                 'succursale_nom' => $u->succursale?->nom,
-                'assignable' => $u->succursale_id !== null, // sans succursale, la zone ne peut pas être créée
+                'assignable' => $u->succursale_id !== null,
             ])->values(),
         ]);
     }
 
-    /** Pas de succursale_id ici : elle vient toujours du superviseur. */
     private function validateZone(Request $request, ?int $ignoreId = null): array
     {
         return $request->validate([
@@ -149,10 +123,5 @@ class ZoneController extends Controller
             'rayon_km' => 'nullable|numeric|min:0',
             'actif' => 'sometimes|boolean',
         ]);
-    }
-
-    private function exiger(Request $request, string $permission): void
-    {
-        abort_unless($request->user()?->hasPermission($permission), 403, 'Action non autorisée');
     }
 }

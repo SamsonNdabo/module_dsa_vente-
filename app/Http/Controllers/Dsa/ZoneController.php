@@ -85,7 +85,7 @@ class ZoneController extends Controller
     public function superviseurs(Request $request)
     {
         $user = $request->user();
-        $roleIds = Role::whereIn('code', ['CHEF_AGENCE', 'SUPERVISEUR', 'SUPERVISEUR_DSA'])->pluck('id');
+        $roleIds = Role::whereIn('code', ['CHEF_AGENCE', 'AGENT_DSA', 'SUPERVISEUR_DSA'])->pluck('id');
 
         $superviseurs = Utilisateur::query()
             ->where('statut', 'ACTIF')

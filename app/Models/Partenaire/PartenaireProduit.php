@@ -8,18 +8,23 @@ class PartenaireProduit extends Model
 {
     protected $table = 'partenaire_produits';
     
-    // Désactivé car on utilise 'date_ajout' 
+    // Désactivé car on utilise 'date_ajout'
     public $timestamps = false; 
 
     protected $fillable = [
         'id_partenaire',
-        'type_produit',
+        'type_produit', // 'STOCK' ou 'EPARGNE'
         'id_produit',
-        'actif'
+        'prix_specifique',    
+        'commission_specifique', 
+        'actif',
+        'date_ajout',
     ];
 
     protected $casts = [
         'actif' => 'boolean',
+        'prix_specifique' => 'decimal:2',
+        'commission_specifique' => 'decimal:2',
         'date_ajout' => 'datetime',
     ];
 
@@ -28,7 +33,18 @@ class PartenaireProduit extends Model
      */
     public function partenaire()
     {
-        // On précise le namespace complet car Partenaire est peut-être aussi dans ce dossier
         return $this->belongsTo(Partenaire::class, 'id_partenaire');
+    }
+    
+    //  AJOUT UTILE : Accès direct au produit (Stock)
+    public function produitStock()
+    {
+        return $this->belongsTo(\App\Models\Produit::class, 'id_produit');
+    }
+
+    //  AJOUT UTILE : Accès direct au produit (Épargne)
+    public function produitEpargne()
+    {
+        return $this->belongsTo(\App\Models\ProduitEpargne::class, 'id_produit');
     }
 }

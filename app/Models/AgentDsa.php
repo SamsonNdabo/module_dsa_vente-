@@ -20,6 +20,7 @@ class AgentDsa extends Model
         'utilisateur_id',
         'zone_id',
         'superviseur_id',
+        'sexe',
         'date_embauche',
         'date_resiliation',
         'statut',
@@ -29,7 +30,6 @@ class AgentDsa extends Model
         'piece_identite_fichier',
         'created_by',
     ];
-
     protected $casts = [
         'objectifs'        => 'array',
         'date_embauche'    => 'date',

@@ -43,7 +43,7 @@ class CampagneRealisation extends Model
 
     /**
      * Relation avec l'agent.
-     * ✅ Correction : utilise AgentDsa au lieu de Agent.
+     *  Correction : utilise AgentDsa au lieu de Agent.
      */
     public function agent(): BelongsTo
     {

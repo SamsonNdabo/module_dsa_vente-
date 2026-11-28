@@ -1,18 +1,20 @@
 <?php
 
-namespace App\Services;
+namespace App\Services\Client_Kyc;
 
-use App\Models\AgentDsa;
+use App\Models\AgentDsa;   // ✅ correct
 use App\Models\Client;
 use App\Models\Utilisateur;
-use App\Services\ObjectifMesurableService;
+use App\Services\Campagne\CampagneOperationTracker;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 class ClientDsaService
 {
-    public function __construct(private SequenceService $sequences) {}
-
+    public function __construct(
+        private SequenceService $sequences,
+        private CampagneOperationTracker $campagneTracker,  // ← AJOUT
+    ) {}
     /**
      * Crée un Client (unifié POS + DSA).
      *
@@ -22,7 +24,7 @@ class ClientDsaService
     public function creer(array $data, Utilisateur $auteur): Client
     {
         return DB::transaction(function () use ($data, $auteur) {
-            // ─── Anti-doublon : téléphone normalisé + nom complet
+            // ─── Anti-doublon
             $telNormalise = $this->normaliserTelephone($data['telephone']);
             $doublon = Client::where('telephone_normalise', $telNormalise)
                 ->where('nom_complet', $data['nom_complet'])
@@ -45,44 +47,29 @@ class ClientDsaService
             $agent = AgentDsa::find($data['agent_dsa_id'] ?? null);
 
             $client = Client::create([
-                // Rattachement
                 'agent_dsa_id'        => $data['agent_dsa_id'] ?? null,
                 'zone_id'             => $data['zone_id'] ?? $agent?->zone_id,
-
-                // Identité
                 'code_client'         => $this->sequences->suivant('CLIENT', 'CLI'),
                 'type_client'         => $data['type_client'],
                 'nom_complet'         => $data['nom_complet'],
                 'sexe'                => $data['sexe'] ?? null,
                 'date_naissance'      => $data['date_naissance'] ?? null,
-
-                // Contact
                 'telephone'           => $data['telephone'],
                 'telephone_normalise' => $telNormalise,
                 'email'               => $data['email'] ?? null,
                 'adresse'             => $data['adresse'],
-
-                // Personne physique
                 'profession'          => $data['profession'] ?? null,
                 'activite_economique' => $data['activite_economique'] ?? null,
-
-                // Entreprise
                 'raison_sociale'      => $data['raison_sociale'] ?? null,
                 'numero_rc'           => $data['numero_rc'] ?? null,
                 'numero_impot'        => $data['numero_impot'] ?? null,
                 'representant_legal'  => $data['representant_legal'] ?? null,
-
-                // Identité légale
                 'piece_identite_type'   => $data['piece_identite_type'] ?? null,
                 'piece_identite_numero' => $data['piece_identite_numero'] ?? null,
-
-                // Statuts
                 'categorie_client'    => 'STANDARD',
                 'kyc_statut'          => 'AUCUN',
                 'statut'              => 'ACTIF',
                 'source'              => 'DSA',
-
-                // Divers
                 'local_uuid'          => $data['local_uuid'] ?? null,
                 'metadata'            => $data['metadata'] ?? null,
                 'cree_par'            => $auteur->id,
@@ -94,19 +81,13 @@ class ClientDsaService
                 'type_client' => $client->type_client,
             ]);
 
-            // 🎯 Incrément automatique de l'objectif CLIENTS
-            if ($client->agent_dsa_id) {
-                try {
-                    app(ObjectifMesurableService::class)
-                        ->incrementerObjectifsClients($client->agent_dsa_id, $auteur);
-                } catch (\Exception $e) {
-                    \Log::warning('[CLIENT] Incrément objectif CLIENTS échoué', [
-                        'client_id' => $client->id,
-                        'agent_id'  => $client->agent_dsa_id,
-                        'error'     => $e->getMessage(),
-                    ]);
-                }
-            }
+            // 🆕 ENREGISTREMENT AUTOMATIQUE DANS LA CAMPAGNE ACTIVE
+            $this->campagneTracker->tracker(
+                auteur:        $auteur,
+                typeOperation: 'CREATION_CLIENT',
+                sourceId:      $client->id,
+                extra:         ['quantite_operation' => 1, 'montant_operation' => 0]
+            );
 
             return $client->load(['agentDsa', 'zone']);
         });

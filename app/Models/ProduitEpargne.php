@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\BelongsToMany;
-use App\models\Partenaire\Partenaire;
+use App\Models\Partenaire\Partenaire; //  CORRECTION : M majuscule
 
 class ProduitEpargne extends Model
 {
@@ -62,12 +62,23 @@ class ProduitEpargne extends Model
     }
 
     /**
-     * Les partenaires qui proposent ce produit d'épargne.
+     *  CORRECTION : Les partenaires qui proposent ce produit d'épargne.
      */
     public function partenaires(): BelongsToMany
     {
-        return $this->belongsToMany(Partenaire::class, 'partenaire_produits', 'id_produit', 'id_partenaire')
-                    ->wherePivot('type_produit', 'EPARGNE')
-                    ->withPivot('actif', 'date_ajout');
+        return $this->belongsToMany(
+            Partenaire::class,
+            'partenaire_produits',
+            'id_produit',       // clé étrangère de ProduitEpargne dans la table pivot
+            'id_partenaire'     // clé étrangère de Partenaire dans la table pivot
+        )
+        ->withPivot([
+            'type_produit',
+            'prix_specifique',
+            'commission_specifique',
+            'actif',
+            'date_ajout'
+        ])
+        ->wherePivot('type_produit', 'EPARGNE');
     }
 }

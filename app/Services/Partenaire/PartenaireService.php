@@ -4,15 +4,18 @@ namespace App\Services\Partenaire;
 
 use App\Models\Partenaire\Partenaire;
 use App\Models\Partenaire\PartenaireCommissionRecue;
+use App\Models\Partenaire\PartenaireProduit;
 use App\Models\Campagne\Campagne;
 use App\Models\Campagne\CampagneOperation;
 use App\Models\Campagne\CampagneAgent;
 use App\Models\Campagne\CommissionGeneree;
-use App\models\Produit;
+use App\Models\Produit;
 use App\Models\ProduitEpargne;
 use App\Models\Utilisateur;
+use App\Models\AgentDsa;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Collection;
 use Exception;
 
@@ -36,13 +39,32 @@ class PartenaireService
                 'type_partenaire' => $data['type_partenaire'],
                 'email'           => $data['email'],
                 'telephone'       => $data['telephone'] ?? null,
+                'nom_contact'     => $data['nom_contact'] ?? null,
                 'statut'          => 'ACTIF',
             ]);
 
+            if (isset($data['logo']) && $data['logo'] instanceof \Illuminate\Http\UploadedFile) {
+                $path = $data['logo']->store('partenaires/logos', 'public');
+                $partenaire->update(['logo_url' => $path]);
+            }
+
+            if (!empty($data['produits'])) {
+                $catalogueData = collect($data['produits'])->map(fn($p) => [
+                    'id_produit'            => $p['id_produit'],
+                    'type_produit'          => $p['type_produit'],
+                    'prix_specifique'       => $p['prix_specifique'] ?? null,
+                    'commission_specifique' => $p['commission_valeur'] ?? null,
+                    'actif'                 => true,
+                    'date_ajout'            => now(),
+                ])->toArray();
+
+                $partenaire->catalogue()->createMany($catalogueData);
+            }
+
             Log::info('Partenaire créé', [
-                'id'      => $partenaire->id,
-                'code'    => $partenaire->code,
-                'auteur'  => $createur->id,
+                'id'     => $partenaire->id,
+                'code'   => $partenaire->code,
+                'auteur' => $createur->id,
             ]);
 
             DB::commit();
@@ -64,7 +86,16 @@ class PartenaireService
                 'type_partenaire' => $data['type_partenaire'] ?? $partenaire->type_partenaire,
                 'email'           => $data['email'] ?? $partenaire->email,
                 'telephone'       => $data['telephone'] ?? $partenaire->telephone,
+                'nom_contact'     => $data['nom_contact'] ?? $partenaire->nom_contact,
             ]);
+
+            if (isset($data['logo']) && $data['logo'] instanceof \Illuminate\Http\UploadedFile) {
+                if ($partenaire->logo_url) {
+                    Storage::disk('public')->delete($partenaire->logo_url);
+                }
+                $path = $data['logo']->store('partenaires/logos', 'public');
+                $partenaire->update(['logo_url' => $path]);
+            }
 
             DB::commit();
             return $partenaire->fresh();
@@ -92,7 +123,7 @@ class PartenaireService
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 2. FILTRES (Index Web)
+    // 2. FILTRES
     // ═════════════════════════════════════════════════════════════
 
     public function filtrerPartenaires(array $filtres = [])
@@ -117,17 +148,19 @@ class PartenaireService
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 3. STATISTIQUES GLOBALES (Dashboard Partenaire)
+    // 3. STATISTIQUES GLOBALES (DASHBOARD)
     // ═════════════════════════════════════════════════════════════
 
     public function dashboard(int $idPartenaire): array
     {
+        $partenaire = Partenaire::findOrFail($idPartenaire);
+
         $campagnes = Campagne::where('id_partenaire', $idPartenaire)->get();
         $idsCampagnes = $campagnes->pluck('id');
 
-        $nbCampagnes       = $campagnes->count();
-        $nbActives         = $campagnes->where('statut', 'ACTIVE')->count();
-        $nbCloturees       = $campagnes->where('statut', 'CLOTUREE')->count();
+        $nbCampagnes = $campagnes->count();
+        $nbActives   = $campagnes->where('statut', 'ACTIVE')->count();
+        $nbCloturees = $campagnes->where('statut', 'CLOTUREE')->count();
 
         $nbAgents = CampagneAgent::whereIn('id_campagne', $idsCampagnes)
             ->distinct('id_agent')->count('id_agent');
@@ -146,14 +179,17 @@ class PartenaireService
 
         $montantRecu = PartenaireCommissionRecue::where('id_partenaire', $idPartenaire)
             ->where('statut', 'CONFIRME')->sum('montant_confirme');
+
         $ecart = PartenaireCommissionRecue::where('id_partenaire', $idPartenaire)
-            ->where('statut', 'ECART_DETECTE')->sum('ecart');
+            ->where('statut', 'ECART_DETECTE')
+            ->get()
+            ->sum(fn($r) => $r->ecart);
 
         return [
             'partenaire' => [
-                'id'   => $idPartenaire,
-                'nom'  => Partenaire::find($idPartenaire)?->nom,
-                'type' => Partenaire::find($idPartenaire)?->type_partenaire,
+                'id'   => $partenaire->id,
+                'nom'  => $partenaire->nom,
+                'type' => $partenaire->type_partenaire,
             ],
             'campagnes' => [
                 'total'     => $nbCampagnes,
@@ -222,7 +258,7 @@ class PartenaireService
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 5. SUIVI DES PRODUITS (Ventes par produit)
+    // 5. SUIVI DES PRODUITS
     // ═════════════════════════════════════════════════════════════
 
     public function suiviProduits(int $idPartenaire): Collection
@@ -234,7 +270,7 @@ class PartenaireService
             ->whereNotNull('id_produit')
             ->select(
                 'id_produit',
-                DB::raw('COUNT(*) as quantite_vendue'),
+                DB::raw('SUM(quantite_operation) as quantite_vendue'),
                 DB::raw('SUM(montant_operation) as ca_total')
             )
             ->groupBy('id_produit')
@@ -260,20 +296,22 @@ class PartenaireService
         $agentsIds = CampagneAgent::whereIn('id_campagne', $campagnes)
             ->distinct('id_agent')->pluck('id_agent');
 
-        return $agentsIds->map(function ($idAgent) use ($campagnes) {
+        $agents = AgentDsa::with('utilisateur')->whereIn('id', $agentsIds)->get()->keyBy('id');
+
+        return $agentsIds->map(function ($idAgent) use ($campagnes, $agents) {
             $operations = CampagneOperation::whereIn('id_campagne', $campagnes)
                 ->where('id_agent', $idAgent)
                 ->where('compte_dans_objectif', true);
 
-            $agent = \App\Models\Agent::find($idAgent);
+            $agent = $agents[$idAgent] ?? null;
 
             return [
-                'id_agent'     => $idAgent,
-                'agent'        => $agent ? ($agent->prenom . ' ' . $agent->nom) : 'Inconnu',
-                'telephone'    => $agent?->telephone,
-                'nb_operations'=> (clone $operations)->count(),
-                'ca_genere'    => round((clone $operations)->sum('montant_operation'), 2),
-                'commissions'  => round(
+                'id_agent'      => $idAgent,
+                'agent'         => $agent?->utilisateur?->nom_complet ?? 'Inconnu',
+                'telephone'     => $agent?->telephone,
+                'nb_operations' => (clone $operations)->count(),
+                'ca_genere'     => round((clone $operations)->sum('montant_operation'), 2),
+                'commissions'   => round(
                     CommissionGeneree::whereIn('id_campagne', $campagnes)
                         ->where('id_agent', $idAgent)
                         ->sum('montant_calcule'),
@@ -284,52 +322,7 @@ class PartenaireService
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 7. RAPPORTS & EXPORTS
-    // ═════════════════════════════════════════════════════════════
-
-    public function genererRapport(int $idPartenaire, ?string $dateDebut = null, ?string $dateFin = null): array
-    {
-        $campagnes = Campagne::where('id_partenaire', $idPartenaire);
-        if ($dateDebut) $campagnes->where('date_debut', '>=', $dateDebut);
-        if ($dateFin)   $campagnes->where('date_fin',   '<=', $dateFin);
-
-        $idsCampagnes = $campagnes->pluck('id');
-
-        $lignes = CampagneOperation::whereIn('id_campagne', $idsCampagnes)
-            ->with(['agent:id,nom,prenom', 'produit:id,nom', 'campagne:id,code,nom'])
-            ->orderByDesc('date_operation')
-            ->get()
-            ->map(fn($op) => [
-                'date'            => $op->date_operation->format('d/m/Y H:i'),
-                'campagne'        => $op->campagne?->code,
-                'type_operation'  => $op->type_operation,
-                'agent'           => $op->agent ? ($op->agent->prenom . ' ' . $op->agent->nom) : '',
-                'produit'         => $op->produit?->nom,
-                'montant'         => (float) $op->montant_operation,
-                'reference'       => $op->id_operation_source,
-                'confirme'        => (bool) $op->compte_dans_objectif,
-            ]);
-
-        return [
-            'partenaire' => [
-                'nom'  => Partenaire::find($idPartenaire)?->nom,
-                'code' => Partenaire::find($idPartenaire)?->code,
-            ],
-            'periode' => [
-                'debut' => $dateDebut ?? 'Depuis le début',
-                'fin'   => $dateFin ?? 'Aujourd\'hui',
-            ],
-            'resume' => [
-                'nb_operations' => $lignes->count(),
-                'ca_total'      => $lignes->sum('montant'),
-                'commissions'   => round(CommissionGeneree::whereIn('id_campagne', $idsCampagnes)->sum('montant_calcule'), 2),
-            ],
-            'lignes' => $lignes->toArray(),
-        ];
-    }
-
-    // ═════════════════════════════════════════════════════════════
-    // 8. RAPPROCHEMENT FINANCIER
+    // 7. RAPPROCHEMENT FINANCIER
     // ═════════════════════════════════════════════════════════════
 
     public function calculerMontantTheorique(int $idPartenaire, string $debut, string $fin): float
@@ -366,12 +359,6 @@ class PartenaireService
                 'commentaire'        => $commentaire,
             ]);
 
-            Log::info('Rapprochement créé', [
-                'id'       => $rapprochement->id,
-                'ecart'    => $rapprochement->ecart,
-                'statut'   => $statut,
-            ]);
-
             DB::commit();
             return $rapprochement;
 
@@ -405,46 +392,57 @@ class PartenaireService
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 9. NOUVEAU : RÉCUPÉRATION DES PRODUITS
+    // 8. GESTION DU CATALOGUE
     // ═════════════════════════════════════════════════════════════
 
-    /**
-     * Récupère les produits (Stock + Épargne).
-     * Si un partenaire est fourni, renvoie uniquement SES produits.
-     * Sinon, renvoie TOUS les produits paginés (10 par page).
-     */
-    public function getProduits(?int $idPartenaire = null, int $perPage = 10)
+    public function getCataloguePartenaire(int $idPartenaire): Collection
     {
-        // CAS 1 : Aucun partenaire sélectionné -> On renvoie TOUT avec pagination
-        if (!$idPartenaire) {
-            $produitsStock = Produit::where('actif', true)->paginate($perPage, ['*'], 'page_stock');
-            $produitsEpargne = ProduitEpargne::where('actif', true)->paginate($perPage, ['*'], 'page_epargne');
+        try {
+            $catalogue = PartenaireProduit::where('id_partenaire', $idPartenaire)
+                ->with(['produitStock', 'produitEpargne'])
+                ->get();
 
-            return [
-                'produits_stock'    => $produitsStock,
-                'produits_epargne'  => $produitsEpargne,
-            ];
+            Log::info("Catalogue récupéré pour le partenaire ID {$idPartenaire}", [
+                'nombre_produits' => $catalogue->count(),
+            ]);
+
+            return $catalogue->map(function ($item) {
+                $item->produit = $item->type_produit === 'STOCK'
+                    ? $item->produitStock
+                    : $item->produitEpargne;
+                return $item;
+            });
+
+        } catch (\Exception $e) {
+            Log::error("Erreur catalogue partenaire ID {$idPartenaire}: " . $e->getMessage(), [
+                'trace' => $e->getTraceAsString()
+            ]);
+            return collect();
         }
+    }
 
-        // CAS 2 : Un partenaire est sélectionné -> On renvoie uniquement SES produits
-        $partenaire = Partenaire::with(['produitsStock', 'produitsEpargne'])->findOrFail($idPartenaire);
-
+    public function getProduitsDisponibles(int $idPartenaire): array
+    {
         return [
-            'produits_stock'    => $partenaire->produitsStock,
-            'produits_epargne'  => $partenaire->produitsEpargne,
+            'produits_stock'   => Produit::where('actif', true)
+                ->whereDoesntHave('partenaires', fn($q) => $q->where('id_partenaire', $idPartenaire))
+                ->get(),
+
+            'produits_epargne' => ProduitEpargne::where('actif', true)
+                ->whereDoesntHave('partenaires', fn($q) => $q->where('id_partenaire', $idPartenaire))
+                ->get(),
         ];
     }
 
     // ═════════════════════════════════════════════════════════════
-    // 10. SÉCURITÉ : Vérification d'accès
+    // 9. SÉCURITÉ
     // ═════════════════════════════════════════════════════════════
 
     public function peutAcceder(Utilisateur $utilisateur, int $idPartenaire): bool
     {
-        if ($utilisateur->hasPermission('view-all-partenaires')) {
+        if (method_exists($utilisateur, 'hasPermission') && $utilisateur->hasPermission('view-all-partenaires')) {
             return true;
         }
-
         return $utilisateur->partenaire_id === $idPartenaire;
     }
 }

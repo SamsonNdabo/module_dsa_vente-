@@ -545,7 +545,7 @@ class UtilisateurController extends Controller
                 'utilisateur:id,nom_complet,email,telephone,photo_profil',
                 'succursale:id,nom,code',
                 'zone:id,nom,code',
-                'superviseur:id,nom_complet,nom_utilisateur,email,telephone', // ✅ La relation pointe désormais directement sur Utilisateur
+                'superviseur:id,nom_complet,nom_utilisateur,email,telephone', //  La relation pointe désormais directement sur Utilisateur
             ]);
 
         if ($request->boolean('actifs_only', true)) {

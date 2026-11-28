@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
-use App\Models\Agent;
+use App\Models\AgentDsa;
 use App\Models\Partenaire\Partenaire;
 
 class CommissionGeneree extends Model
@@ -32,7 +32,7 @@ class CommissionGeneree extends Model
 
     public function agent(): BelongsTo
     {
-        return $this->belongsTo(Agent::class, 'id_agent');
+        return $this->belongsTo(AgentDsa::class, 'id_agent');
     }
 
     public function campagne(): BelongsTo

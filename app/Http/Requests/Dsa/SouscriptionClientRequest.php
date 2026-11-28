@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests\Dsa;
 
+use App\Models\ActivationSim;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -15,34 +16,35 @@ class SouscriptionClientRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'client_id'       => 'required|integer|exists:clients,id',
-            'type_produit'    => ['required', Rule::in(['STOCK', 'EPARGNE'])],
-            'mode_execution'  => ['nullable', Rule::in(['AUTO', 'VENTE', 'COMMANDE'])],
+            'client_id'      => 'required|integer|exists:clients,id',
+            'type_produit'   => ['required', Rule::in(['STOCK', 'EPARGNE'])],
 
-            // Panier multi-produits
+            // La souscription ne gère plus que la vente.
+            // Les commandes (récurrentes ou non) passent par CommandeDsaService.
+            'mode_execution' => ['nullable', Rule::in(['AUTO', 'VENTE'])],
+
+            // ─── Panier multi-produits (STOCK) ─────────────────────────────
             'items'                 => 'required_if:type_produit,STOCK|array|min:1',
-            'items.*.id_produit'    => 'required_with:items|integer|min:1',
+            'items.*.id_produit'    => 'required_with:items|integer|exists:produits,id',
             'items.*.quantite'      => 'required_with:items|integer|min:1|max:9999',
             'items.*.id_partenaire' => 'nullable|integer|exists:partenaires,id',
 
-            // Épargne
-            'id_produit'      => 'required_if:type_produit,EPARGNE|integer|min:1',
+            // Produit électronique : un IMEI en stock par unité.
+            'items.*.imeis'         => ['nullable', 'array'],
+            'items.*.imeis.*'       => ['string', 'regex:/^\d{15,17}$/'],
+
+            // Produit CARTE_SIM : téléphone + date + statut, par carte.
+            'items.*.cartes_sim'                              => ['nullable', 'array'],
+            'items.*.cartes_sim.*.numero_telephone'           => ['required', 'string', 'max:20'],
+            'items.*.cartes_sim.*.date'                       => ['required', 'date', 'before_or_equal:today'],
+            'items.*.cartes_sim.*.statut'                     => ['required', Rule::in(ActivationSim::STATUTS)],
+
+            // ─── Épargne ───────────────────────────────────────────────────
+            'id_produit'      => 'required_if:type_produit,EPARGNE|integer|exists:produits_epargne,id',
             'id_partenaire'   => 'nullable|integer|exists:partenaires,id',
             'montant_initial' => 'nullable|numeric|min:0',
 
-            // Livraison
-            'mode_livraison'           => ['nullable', Rule::in(['DOMICILE', 'POINT_RELAIS', 'RETRAIT_MAGASIN'])],
-            'adresse_livraison'        => 'nullable|string|max:500',
-            'telephone_livraison'      => 'nullable|string|max:30',
-            'date_livraison_souhaitee' => 'nullable|date|after_or_equal:today', // 🆕
-
-            // Récurrence
-            'est_recurrente'           => 'sometimes|boolean',
-            'recurrence_type'          => ['nullable', Rule::in(['AUCUNE', 'HEBDOMADAIRE', 'MENSUEL', 'TRIMESTRIEL', 'ANNUEL'])],
-            'recurrence_intervalle'    => 'nullable|integer|min:1|max:12',
-            'recurrence_date_fin'      => 'nullable|date|after:today',
-            'recurrence_nb_occurrences'=> 'nullable|integer|min:1|max:100',
-
+            // ─── Vente ─────────────────────────────────────────────────────
             'caisse_id' => 'nullable|integer|exists:caisses,id',
             'notes'     => 'nullable|string|max:500',
         ];
@@ -53,51 +55,15 @@ class SouscriptionClientRequest extends FormRequest
         return [
             'client_id.required'                => 'Le client est obligatoire.',
             'type_produit.in'                   => 'Type invalide.',
+            'mode_execution.in'                 => 'Seule la vente est autorisée ici. Les commandes passent par le service de commandes DSA.',
             'items.required_if'                 => 'Ajoutez au moins un produit au panier.',
             'items.*.quantite.min'              => 'Quantité minimum : 1.',
+            'items.*.imeis.*.regex'             => 'Un IMEI doit comporter entre 15 et 17 chiffres.',
+            'items.*.cartes_sim.*.numero_telephone.required' => 'Le numéro de téléphone est obligatoire pour chaque carte SIM.',
+            'items.*.cartes_sim.*.date.required'             => 'La date de la carte SIM est obligatoire.',
+            'items.*.cartes_sim.*.statut.required'           => 'Le statut de la carte SIM est obligatoire.',
+            'items.*.cartes_sim.*.statut.in'                 => 'Statut de carte SIM invalide.',
             'id_produit.required_if'            => 'Le produit est obligatoire pour l\'épargne.',
-            'date_livraison_souhaitee.after_or_equal' => 'La date de livraison doit être aujourd\'hui ou plus tard.',
-            'recurrence_intervalle.min'         => 'L\'intervalle doit être au moins 1.',
-            'recurrence_intervalle.max'         => 'L\'intervalle ne peut pas dépasser 12.',
-            'recurrence_nb_occurrences.max'     => 'Maximum 100 occurrences.',
         ];
-    }
-
-    public function withValidator($validator): void
-    {
-        $validator->after(function ($v) {
-            if (! $this->boolean('est_recurrente')) {
-                return;
-            }
-
-            // Type obligatoire
-            if (! $this->filled('recurrence_type') || $this->input('recurrence_type') === 'AUCUNE') {
-                $v->errors()->add('recurrence_type', 'Le type de récurrence est obligatoire.');
-            }
-
-            // Intervalle obligatoire
-            if (! $this->filled('recurrence_intervalle')) {
-                $v->errors()->add('recurrence_intervalle', 'L\'intervalle de récurrence est obligatoire.');
-            }
-
-            // ⚠️ NOUVEAU : soit date_fin, soit nb_occurrences (au moins un des deux)
-            $aDateFin       = $this->filled('recurrence_date_fin');
-            $aNbOccurrences = $this->filled('recurrence_nb_occurrences');
-
-            if (! $aDateFin && ! $aNbOccurrences) {
-                $v->errors()->add(
-                    'recurrence_nb_occurrences',
-                    'Renseignez soit le nombre d\'occurrences (la date de fin sera calculée), soit la date de fin.'
-                );
-            }
-
-            // Si les deux sont renseignés, on préfère nb_occurrences (calcul auto)
-            if ($aDateFin && $aNbOccurrences) {
-                $v->errors()->add(
-                    'recurrence_date_fin',
-                    'Renseignez soit le nombre d\'occurrences (calcul auto), soit la date de fin, pas les deux.'
-                );
-            }
-        });
     }
 }

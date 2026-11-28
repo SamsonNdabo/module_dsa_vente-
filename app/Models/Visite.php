@@ -10,7 +10,7 @@ class Visite extends Model
 {
     use HasFactory, SoftDeletes;
 
-    protected $table = 'visites';
+    protected $table = 'visites'; 
 
     protected $fillable = [
         'reference',

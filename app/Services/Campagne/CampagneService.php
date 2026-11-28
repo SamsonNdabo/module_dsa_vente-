@@ -18,6 +18,7 @@ use App\Models\Campagne\CommissionGeneree;
 use App\Models\Campagne\CommissionHistorique;
 use App\Models\ProduitEpargne;
 use App\Models\Visite;
+use App\Models\Facture;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Collection;
@@ -29,9 +30,6 @@ class CampagneService
     // HELPERS PRIVÉS : NORMALISATION DES OBJECTIFS (JSON)
     // ============================================================
 
-    /**
-     * Transforme le payload plat (ex: objectif_visite) en JSON structuré.
-     */
     private function normaliserObjectifsProduit(array $p): array
     {
         $obj = $p['objectifs'] ?? [];
@@ -46,9 +44,6 @@ class CampagneService
         return $obj;
     }
 
-    /**
-     * Transforme le payload plat d'un stock agent en JSON structuré.
-     */
     private function normaliserObjectifsStock(array $s): array
     {
         $obj = $s['objectifs'] ?? [];
@@ -90,7 +85,7 @@ class CampagneService
             if (!empty($data['produits'])) {
                 foreach ($data['produits'] as $p) {
                     $objectifs = $this->normaliserObjectifsProduit($p);
-                    
+
                     CampagneProduit::create([
                         'id_campagne'       => $campagne->id,
                         'id_produit'        => $p['id_produit'],
@@ -128,7 +123,7 @@ class CampagneService
                     if (!empty($a['stocks'])) {
                         foreach ($a['stocks'] as $s) {
                             $objectifsStock = $this->normaliserObjectifsStock($s);
-                            
+
                             CampagneAgentStock::create([
                                 'id_campagne_agent' => $campagneAgent->id,
                                 'id_produit'        => $s['id_produit'],
@@ -193,7 +188,7 @@ class CampagneService
 
                 foreach ($data['produits'] as $p) {
                     $objectifs = $this->normaliserObjectifsProduit($p);
-                    
+
                     CampagneProduit::updateOrCreate(
                         ['id_campagne' => $campagne->id, 'id_produit' => $p['id_produit']],
                         [
@@ -249,7 +244,7 @@ class CampagneService
 
                         foreach ($a['stocks'] as $s) {
                             $objectifsStock = $this->normaliserObjectifsStock($s);
-                            
+
                             CampagneAgentStock::updateOrCreate(
                                 ['id_campagne_agent' => $campagneAgent->id, 'id_produit' => $s['id_produit']],
                                 [
@@ -354,10 +349,12 @@ class CampagneService
 
         DB::beginTransaction();
         try {
-            $campagne->agents()->whereNull('date_fin_affectation')->update([
-                'date_fin_affectation' => now(),
-                'statut_affectation'   => 'RETIREE',
-            ]);
+            CampagneAgent::where('id_campagne', $campagne->id)
+                ->whereNull('date_fin_affectation')
+                ->update([
+                    'date_fin_affectation' => now(),
+                    'statut_affectation'   => 'RETIREE',
+                ]);
 
             $this->calculerBonusCampagne($campagne);
             $campagne->update(['statut' => 'CLOTUREE']);
@@ -368,6 +365,43 @@ class CampagneService
             DB::rollBack();
             throw $e;
         }
+    }
+
+    public function annulerCampagne(Campagne $campagne): Campagne
+    {
+        if (!in_array($campagne->statut, ['BROUILLON', 'PLANIFIEE', 'ACTIVE', 'EN_PAUSE'])) {
+            throw new Exception("Cette campagne ne peut plus être annulée (statut actuel : {$campagne->statut}).");
+        }
+
+        DB::beginTransaction();
+        try {
+            if (in_array($campagne->statut, ['ACTIVE', 'EN_PAUSE'])) {
+                CampagneAgent::where('id_campagne', $campagne->id)
+                    ->whereNull('date_fin_affectation')
+                    ->update([
+                        'date_fin_affectation' => now(),
+                        'statut_affectation'   => 'RETIREE',
+                    ]);
+            }
+
+            $campagne->update(['statut' => 'ANNULEE']);
+            DB::commit();
+            return $campagne;
+
+        } catch (Exception $e) {
+            DB::rollBack();
+            throw $e;
+        }
+    }
+
+    public function archiverCampagne(Campagne $campagne): Campagne
+    {
+        if (!in_array($campagne->statut, ['CLOTUREE', 'ANNULEE'])) {
+            throw new Exception("Seule une campagne CLOTUREE ou ANNULEE peut être archivée.");
+        }
+
+        $campagne->update(['statut' => 'ARCHIVEE']);
+        return $campagne;
     }
 
     // ============================================================
@@ -481,7 +515,7 @@ class CampagneService
 
         if (!$agentAffecte) {
             Log::warning("Agent non affecté à cette campagne", [
-                'id_campagne' => $campagne->id, 
+                'id_campagne' => $campagne->id,
                 'id_agent' => $data['id_agent']
             ]);
             return null;
@@ -500,8 +534,8 @@ class CampagneService
         try {
             $operation = CampagneOperation::create([
                 'id_campagne'          => $campagne->id,
-                'type_operation'       => $data['type_operation'], 
-                'id_operation_source'  => $data['id_operation_source'], 
+                'type_operation'       => $data['type_operation'],
+                'id_operation_source'  => $data['id_operation_source'],
                 'id_agent'             => $data['id_agent'],
                 'id_produit'           => $data['id_produit'] ?? null,
                 'montant_operation'    => $data['montant_operation'] ?? 0.00,
@@ -515,7 +549,7 @@ class CampagneService
 
             DB::commit();
             return $operation;
-            
+
         } catch (Exception $e) {
             DB::rollBack();
             Log::error("Erreur enregistrement opération campagne", [
@@ -537,7 +571,7 @@ class CampagneService
 
         foreach ($regles as $regle) {
             $valeur = 0;
-            
+
             switch ($regle->type_indicateur) {
                 case 'NB_VENTES':
                     $valeur = ($operation->type_operation === 'VENTE') ? ($operation->quantite_operation ?? 1) : 0;
@@ -712,10 +746,7 @@ class CampagneService
 
         $classement = CampagneOperation::where('id_campagne', $campagne->id)
             ->where('compte_dans_objectif', true)
-            ->where('type_operation', 'VENTE')                       
-            ->select('id_agent', DB::raw(
-                "COUNT(DISTINCT SUBSTRING_INDEX(id_operation_source, ':', 1)) as score"
-            ))
+            ->select('id_agent', DB::raw('COUNT(*) as score'))
             ->groupBy('id_agent')
             ->orderByDesc('score')
             ->get();
@@ -841,7 +872,6 @@ class CampagneService
         $commissionsEnAttente = CommissionGeneree::where('id_campagne', $idCampagne)
             ->whereIn('statut', ['CALCULEE', 'VALIDEE'])->sum('montant_calcule');
 
-        // ✅ OBJECTIFS DYNAMIQUES VIA JSON
         $produitsCampagne = CampagneProduit::where('id_campagne', $idCampagne)->get();
         $objectifsParType = [];
 
@@ -849,14 +879,12 @@ class CampagneService
             foreach (($cp->objectifs ?? []) as $type => $valeur) {
                 $objectifsParType[$type] = ($objectifsParType[$type] ?? 0) + (float) $valeur;
             }
-            // Compatibilité legacy
             if (empty($cp->objectifs)) {
                 $objectifsParType['quantite'] = ($objectifsParType['quantite'] ?? 0) + (int) $cp->objectif_quantite;
                 $objectifsParType['montant']  = ($objectifsParType['montant']  ?? 0) + (float) $cp->objectif_montant;
             }
         }
 
-        // ✅ RÉALISATIONS DYNAMIQUES (à partir des opérations)
         $rows = CampagneOperation::where('id_campagne', $idCampagne)
             ->where('compte_dans_objectif', true)
             ->selectRaw("
@@ -893,7 +921,6 @@ class CampagneService
             }
         }
 
-        // Fusion des clés
         $toutesLesCles = array_unique(array_merge(
             array_keys($objectifsParType),
             array_keys($realisationsParType)
@@ -952,7 +979,7 @@ class CampagneService
                 'objectif_global'    => $objectifGlobal,
                 'realisation_globale'=> round($realisationGlobale, 2),
                 'taux_atteinte'      => $tauxAtteinte,
-                'par_type'           => $parType, // ✅ Ajout dynamique
+                'par_type'           => $parType,
             ],
         ];
     }
@@ -1010,7 +1037,6 @@ class CampagneService
             $ops = $operationsParAgent[$affectation->id_agent] ?? collect();
             $stocks = $stocksParAffectation[$affectation->id] ?? collect();
 
-            // Objectifs globaux de l'agent
             $objectifsAgent = [];
             foreach ($stocks as $stock) {
                 foreach (($stock->objectifs ?? []) as $type => $val) {
@@ -1029,7 +1055,6 @@ class CampagneService
 
             $taux = $objectif > 0 ? round(($realisation / $objectif) * 100, 2) : 0;
 
-            // Réalisations par type
             $realisationsAgent = [
                 'quantite'   => $realisation,
                 'montant'    => $ca,
@@ -1087,8 +1112,8 @@ class CampagneService
                 'commissions'            => round($commissions, 2),
                 'en_retard'              => $taux < 50,
                 'a_atteint'              => $taux >= 100,
-                'objectifs_par_type'     => $objectifsAgent,      // ✅ Ajout
-                'realisations_par_type'  => $realisationsAgent,   // ✅ Ajout
+                'objectifs_par_type'     => $objectifsAgent,
+                'realisations_par_type'  => $realisationsAgent,
                 'produits'               => $produitsDetail,
                 'operations'             => $formattedOps,
                 'chartData'              => [],
@@ -1136,7 +1161,7 @@ class CampagneService
 
             $vendu = (int) $ops->where('type_operation', 'VENTE')->sum('quantite_operation');
             $ca = (float) $ops->sum('montant_operation');
-            
+
             $objectif = (int) ($cp->objectifs['quantite'] ?? $cp->objectif_quantite);
             $taux = $objectif > 0 ? round(($vendu / $objectif) * 100, 2) : 0;
 
@@ -1180,7 +1205,7 @@ class CampagneService
                     'dayOfWeek' => $o->date_operation ? $o->date_operation->translatedFormat('l') : now()->translatedFormat('l'),
                     'time' => $o->date_operation ? $o->date_operation->format('H:i') : '00:00',
                     'type' => $o->type_operation,
-                    'agentName' => 'Agent', 
+                    'agentName' => 'Agent',
                     'productName' => $o->produit?->nom ?? $produit?->nom ?? 'Inconnu',
                     'productImage' => $o->produit?->image_principale ?? $o->produit?->image_url ?? $produit?->image_principale,
                     'quantity' => $o->quantite_operation,
@@ -1198,8 +1223,8 @@ class CampagneService
                 'ca_genere'              => round($ca, 2),
                 'reste_a_vendre'         => max(0, $objectif - $vendu),
                 'a_atteint'              => $taux >= 100,
-                'objectifs_par_type'     => $cp->objectifs ?? [],           // ✅ Ajout
-                'realisations_par_type'  => $realisationsProduit,           // ✅ Ajout
+                'objectifs_par_type'     => $cp->objectifs ?? [],
+                'realisations_par_type'  => $realisationsProduit,
                 'agents'                 => $agentsProduit,
                 'operations'             => $formattedOps,
                 'chartData'              => [],
@@ -1307,7 +1332,7 @@ class CampagneService
                 'realisation'            => $realisation,
                 'ca_genere'              => round($ca, 2),
                 'taux_atteinte'          => $taux,
-                'realisations_par_type'  => $realisationsZone,    // ✅ Ajout
+                'realisations_par_type'  => $realisationsZone,
                 'agents'                 => $agentsDetail,
                 'operations'             => $formattedOps,
                 'chartData'              => [],
@@ -1409,7 +1434,6 @@ class CampagneService
             $campagne = $affectation->campagne;
             if (!$campagne || $campagne->statut !== 'ACTIVE') return null;
 
-            // Calcul des objectifs et réalisations via le JSON
             $objectifsAgent = [];
             foreach ($affectation->stocks as $stock) {
                 foreach (($stock->objectifs ?? []) as $type => $val) {
@@ -1458,13 +1482,13 @@ class CampagneService
                 'commissions_payees'=> round($commissionsPayees, 2),
                 'rang'              => $rang,
                 'total_agents'      => $classement->count(),
-                'objectifs_par_type'=> $objectifsAgent, // ✅ Ajout
+                'objectifs_par_type'=> $objectifsAgent,
                 'stocks'            => $affectation->stocks->map(fn($s) => [
                     'produit' => $s->produit?->nom,
                     'quantite_remise' => $s->quantite_remise,
                     'quantite_vendue' => $s->quantite_vendue,
                     'stock_restant'   => $s->stock_restant,
-                    'objectifs'       => $s->objectifs, // ✅ Ajout
+                    'objectifs'       => $s->objectifs,
                 ]),
             ];
         })->filter()->values();
@@ -1510,7 +1534,7 @@ class CampagneService
             ->whereBetween('date_operation', [$debut, $fin])
             ->get()
             ->groupBy(fn($o) => $o->date_operation->format('Y-m-d'));
-            
+
         $result = [];
         $cumul = 0;
         for ($d = $debut->copy(); $d <= $fin; $d->addDay()) {
@@ -1528,49 +1552,37 @@ class CampagneService
     }
 
     public function topAgentsParType(int $idCampagne, int $limit = 5): array
-{
-    $map = [
-        'client'     => 'CREATION_CLIENT',
-        'visite'     => 'VISITE',
-        'plainte'    => 'PLAINTE',
-        'suggestion' => 'SUGGESTION',
-        'quantite'   => 'VENTE',
-    ];
+    {
+        $map = [
+            'client'     => 'CREATION_CLIENT',
+            'visite'     => 'VISITE',
+            'plainte'    => 'PLAINTE',
+            'suggestion' => 'SUGGESTION',
+            'quantite'   => 'VENTE',
+        ];
 
-    $result = [];
-    foreach ($map as $key => $opType) {
-
-        $query = CampagneOperation::where('id_campagne', $idCampagne)
-            ->where('compte_dans_objectif', true)
-            ->where('type_operation', $opType);
-
-        // Pour VENTE, compter les factures distinctes ; sinon COUNT(*)
-        if ($opType === 'VENTE') {
-            // id_operation_source = "{facture_id}:{produit_id}" → extraire facture_id
-            $query->select('id_agent', DB::raw(
-                "COUNT(DISTINCT SUBSTRING_INDEX(id_operation_source, ':', 1)) as total"
-            ));
-        } else {
-            $query->select('id_agent', DB::raw('COUNT(*) as total'));
+        $result = [];
+        foreach ($map as $key => $opType) {
+            $result[$key] = CampagneOperation::where('id_campagne', $idCampagne)
+                ->where('compte_dans_objectif', true)
+                ->where('type_operation', $opType)
+                ->select('id_agent', DB::raw('COUNT(*) as total'))
+                ->groupBy('id_agent')
+                ->orderByDesc('total')
+                ->limit($limit)
+                ->with('agent.utilisateur')
+                ->get()
+                ->map(fn($row) => [
+                    'id_agent' => $row->id_agent,
+                    'nom'      => $row->agent?->utilisateur?->nom_complet ?? 'Inconnu',
+                    'total'    => (int) $row->total,
+                ]);
         }
-
-        $result[$key] = $query
-            ->groupBy('id_agent')
-            ->orderByDesc('total')
-            ->limit($limit)
-            ->with('agent.utilisateur')
-            ->get()
-            ->map(fn($row) => [
-                'id_agent' => $row->id_agent,
-                'nom'      => $row->agent?->utilisateur?->nom_complet ?? 'Inconnu',
-                'total'    => (int) $row->total,
-            ]);
+        return $result;
     }
-    return $result;
-}
 
     // ============================================================
-    // 15. RÉCUPÉRATION DES DÉTAILS D'UNE OPÉRATION (UNIVERSEL)
+    // 15. RÉCUPÉRATION DES DÉTAILS D'UNE OPÉRATION (UNIVERSELLE)
     // ============================================================
 
     public function getDetailsOperationSource(CampagneOperation $operation): ?array
@@ -1586,44 +1598,18 @@ class CampagneService
                     'adresse'       => $client->adresse,
                     'date_creation' => $client->created_at->format('d/m/Y H:i'),
                 ] : null;
- 
+
             case 'VENTE':
-                $src = (string) $operation->id_operation_source;
-
-                // Nouveau format : "{facture_id}:{produit_id}"
-                if (str_contains($src, ':')) {
-                    [$factureId, $produitId] = explode(':', $src, 2);
-
-                    $facture = \App\Models\Facture::with(['lignes.produit', 'client'])->find($factureId);
-                    if (!$facture) {
-                        return null;
-                    }
-
-                    $produit = $operation->produit
-                        ?? \App\Models\Produit::find($produitId);
-
-                    return [
-                        'type'       => 'Vente',
-                        'reference'  => $facture->reference,
-                        'produit'    => $produit?->nom,
-                        'quantite'   => (int) $operation->quantite_operation,
-                        'montant'    => (float) $operation->montant_operation,
-                        'date_vente' => $facture->date_facture?->format('d/m/Y H:i'),
-                        'client'     => $facture->client?->nom_complet,
-                    ];
-                }
-
-                // Fallback : ancien format (id_operation_source = factures.id)
-                $vente = \App\Models\Facture::with('lignes.produit')->find($src);
+                $vente = Facture::with('produit')->find($operation->id_operation_source);
                 return $vente ? [
-                    'type'       => 'Vente (ancien format)',
+                    'type'       => 'Vente',
                     'reference'  => $vente->reference,
-                    'produit'    => null,
-                    'quantite'   => (int) $vente->lignes->sum('quantite'),
-                    'montant'    => (float) $vente->total_ttc,
-                    'date_vente' => $vente->created_at?->format('d/m/Y H:i'),
+                    'produit'    => $vente->produit?->nom,
+                    'quantite'   => $vente->quantite,
+                    'montant'    => $vente->total_ttc,
+                    'date_vente' => $vente->created_at->format('d/m/Y H:i'),
                 ] : null;
- 
+
             case 'VISITE':
                 $visite = Visite::with('client')->find($operation->id_operation_source);
                 return $visite ? [

@@ -26,6 +26,7 @@ class AgentDsaService
      *
      * @return array{agent: AgentDsa}
      */
+
     public function creer(array $d, Utilisateur $auteur): array
     {
         return DB::transaction(function () use ($d, $auteur) {
@@ -212,6 +213,91 @@ class AgentDsaService
             return $agent->fresh(['utilisateur', 'zone']);
         });
     }
+
+        /**
+     * Affecte un ou plusieurs agents DSA à une zone en une seule transaction.
+     *
+     * @param  int[]  $agentIds
+     * @return \Illuminate\Database\Eloquent\Collection<int, AgentDsa>
+     */
+    public function affecterMultiple(array $agentIds, int $zoneId, Utilisateur $auteur)
+    {
+        $agentIds = array_values(array_unique(array_map('intval', $agentIds)));
+
+        return DB::transaction(function () use ($agentIds, $zoneId, $auteur) {
+            $zone = $this->zoneAffectable($zoneId);
+            $now = now();
+
+            $agents = AgentDsa::whereIn('id', $agentIds)
+                ->lockForUpdate()
+                ->with('utilisateur')
+                ->get()
+                ->keyBy('id');
+
+            if ($agents->count() !== count($agentIds)) {
+                $manquants = array_diff($agentIds, $agents->keys()->all());
+                throw ValidationException::withMessages([
+                    'agent_ids' => ['Agent(s) introuvable(s) : ' . implode(', ', $manquants)],
+                ]);
+            }
+
+            // Vérification globale avant modification (évite les affectations partielles)
+            foreach ($agentIds as $id) {
+                /** @var AgentDsa $agent */
+                $agent = $agents->get($id);
+
+                if ($agent->statut === AgentStatut::RESILIE) {
+                    throw ValidationException::withMessages([
+                        'agent_ids' => ["L'agent #{$agent->id} ({$agent->nomComplet()}) est résilié et ne peut pas être affecté."],
+                    ]);
+                }
+
+                if ((int) $agent->zone_id === (int) $zone->id) {
+                    throw ValidationException::withMessages([
+                        'agent_ids' => ["L'agent #{$agent->id} ({$agent->nomComplet()}) est déjà affecté à cette zone."],
+                    ]);
+                }
+            }
+
+            $affectes = collect();
+
+            foreach ($agentIds as $id) {
+                /** @var AgentDsa $agent */
+                $agent = $agents->get($id);
+
+                $agent->affectations()->whereNull('date_fin')->update(['date_fin' => $now]);
+
+                $agent->update([
+                    'zone_id' => $zone->id,
+                    'superviseur_id' => $zone->superviseur_id,
+                ]);
+
+                if ($agent->utilisateur) {
+                    $agent->utilisateur->update(['succursale_id' => $zone->succursale_id]);
+                }
+
+                $agent->affectations()->create([
+                    'zone_id' => $zone->id,
+                    'superviseur_id' => $zone->superviseur_id,
+                    'date_debut' => $now,
+                    'effectue_par' => $auteur->id,
+                ]);
+
+                $auteur->logAudit('DSA_AGENT_AFFECTE', null, [
+                    'agent_id' => $agent->id,
+                    'zone_id' => $zone->id,
+                    'superviseur_id' => $zone->superviseur_id,
+                    'succursale_id' => $zone->succursale_id,
+                ]);
+
+                $affectes->push($agent->fresh(['utilisateur', 'zone']));
+            }
+
+            return $affectes;
+        });
+    }
+
+
 
     /* ═══════════════════════════════════════════════════════════
        INTERNE

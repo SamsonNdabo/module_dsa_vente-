@@ -1,22 +1,20 @@
 <?php
 
-namespace App\Services;
+namespace App\Services\Souscription;
 
 use App\DTO\SouscriptionRequest;
 use App\Models\Caisses;
 use App\Models\Client;
-use App\Models\CommandeClient;
 use App\Models\CompteEpargne;
 use App\Models\Facture;
-use App\Models\KycDossier;
-use App\Models\KycPiece;
-use App\Models\LigneCommande;
+use App\Models\Kyc\KycDossier;
+use App\Models\Kyc\KycPiece;
 use App\Models\LigneFacture;
 use App\Models\Paiement;
-use App\Models\PartenaireProduit;
+use App\Models\Partenaire\PartenaireProduit;
 use App\Models\Produit;
 use App\Models\ProduitEpargne;
-use App\Models\RegleKycPartenaire;
+use App\Models\Kyc\RegleKycPartenaire;
 use App\Models\StockSuccursale;
 use App\Models\Utilisateur;
 use Illuminate\Support\Facades\DB;
@@ -26,7 +24,6 @@ class SouscriptionService
 {
     public function __construct(
         private POSService $posService,
-        private CommandeService $commandeService,
     ) {}
 
     public function souscrire(SouscriptionRequest $dto, Utilisateur $auteur): array
@@ -66,58 +63,21 @@ class SouscriptionService
                 ]);
             }
 
-            // 🆕 Détecter si c'est une vente hors-caisse (produit partenaire)
             $estHorsCaisse = (bool) ($facture->metadata['hors_caisse'] ?? false)
                 || ($facture->metadata['source'] ?? null) === 'DSA_SOUSCRIPTION_HORS_CAISSE';
 
-            if ($estHorsCaisse) {
-                return $this->finaliserVenteHorsCaisse($facture, $modePaiement, $montant, $notes, $auteur);
-            }
+            $result = $estHorsCaisse
+                ? $this->finaliserVenteHorsCaisse($facture, $modePaiement, $montant, $notes, $auteur)
+                : $this->finaliserVenteStandard($facture, $modePaiement, $montant, $notes, $auteur);
 
-            // ─── Circuit standard (caisse + écriture) ───
-            $caisseId = $facture->metadata['caisse_id_prevue']
-                ?? $facture->caisse_id
-                ?? null;
-
-            if (! $caisseId) {
-                throw ValidationException::withMessages([
-                    'caisse_id' => 'Impossible de déterminer la caisse pour cette facture.',
-                ]);
-            }
-
-            $caisse = Caisses::find($caisseId);
-            if (! $caisse || $caisse->statut !== 'OUVERTE') {
-                throw ValidationException::withMessages([
-                    'caisse_id' => 'La caisse associée à cette facture n\'est pas ouverte.',
-                ]);
-            }
-
-            $paiement = $this->posService->payerVente($factureId, [
-                'mode_paiement' => $modePaiement,
-                'caisse_id'     => $caisseId,
-                'montant'       => $montant ?? $facture->total_ttc,
-                'notes'         => $notes ?? 'Paiement finalisation souscription DSA',
-            ]);
-
+            // 🆕 ENREGISTREMENT DANS LA CAMPAGNE (même logique que POSService)
             $facture->refresh();
+            if ($facture->statut === 'PAYEE') {
+                app(\App\Services\Campagne\CampagneOperationTracker::class)
+                    ->trackerVenteFacture($facture, $auteur);
+            }
 
-            return [
-                'facture_id'    => $facture->id,
-                'facture_ref'   => $facture->reference,
-                'statut'        => $facture->statut,
-                'total'         => (float) $facture->total_ttc,
-                'montant_regle' => (float) $facture->montant_regle,
-                'caisse_id'     => $caisseId,
-                'caisse_nom'    => $caisse->nom,
-                'circuit'       => 'STANDARD',
-                'paiement'      => [
-                    'id'            => $paiement['paiement']?->id ?? null,
-                    'reference'     => $paiement['paiement']?->reference ?? null,
-                    'mode_paiement' => $modePaiement,
-                    'montant'       => $montant ?? $facture->total_ttc,
-                ],
-                'message' => "Vente finalisée — facture {$facture->reference} payée.",
-            ];
+            return $result;
         });
     }
 
@@ -216,7 +176,7 @@ class SouscriptionService
     }
 
     /* ═══════════════════════════════════════════════════════════
-       STOCK — Panier multi-produits
+       STOCK — Panier multi-produits (VENTE UNIQUEMENT)
        ═══════════════════════════════════════════════════════════ */
 
     private function souscrireStock(SouscriptionRequest $dto, Client $client, Utilisateur $auteur): array
@@ -227,8 +187,15 @@ class SouscriptionService
             ]);
         }
 
+        // La souscription ne gère plus que la vente : toute demande de commande
+        // doit passer par CommandeDsaService (workflow occurrences + récurrence).
+        if (! in_array($dto->modeExecution, ['VENTE', 'AUTO'], true)) {
+            throw ValidationException::withMessages([
+                'mode_execution' => 'La souscription ne gère que la vente. Les commandes passent par CommandeDsaService.',
+            ]);
+        }
+
         $lignes = [];
-        $totalStockOk = true;
 
         foreach ($dto->items as $item) {
             $produit = Produit::findOrFail($item['id_produit']);
@@ -254,31 +221,25 @@ class SouscriptionService
             $stockDisponible = $stock ? (int) $stock->quantite_disponible : 0;
             $quantite = (int) $item['quantite'];
 
+            // Vente = stock immédiatement disponible obligatoire.
             if ($stockDisponible < $quantite) {
-                $totalStockOk = false;
+                throw ValidationException::withMessages([
+                    'items' => "Stock insuffisant pour '{$produit->nom}' : disponible {$stockDisponible}, demandé {$quantite}. "
+                        . "Pour commander, passez par la création de commande DSA.",
+                ]);
             }
 
             $lignes[] = [
-                'produit'         => $produit,
-                'quantite'        => $quantite,
-                'partenaire_id'   => $partenaireId,
-                'est_partenaire'  => $estPartenaire,
-                'stock'           => $stock,
-                'stock_disponible'=> $stockDisponible,
-                'succursale_id'   => $succursaleId,
+                'produit'        => $produit,
+                'quantite'       => $quantite,
+                'partenaire_id'  => $partenaireId,
+                'est_partenaire' => $estPartenaire,
+                'stock'          => $stock,
+                'succursale_id'  => $succursaleId,
             ];
         }
 
-        $mode = $dto->modeExecution;
-        if ($mode === 'AUTO') {
-            $mode = $totalStockOk ? 'VENTE' : 'COMMANDE';
-        }
-
-        if ($mode === 'VENTE') {
-            return $this->executerVente($lignes, $dto, $client, $auteur);
-        }
-
-        return $this->executerCommande($lignes, $dto, $client, $auteur);
+        return $this->executerVente($lignes, $dto, $client, $auteur);
     }
 
     /* ═══════════════════════════════════════════════════════════
@@ -291,16 +252,16 @@ class SouscriptionService
         $lignesStandards   = array_filter($lignes, fn ($l) => ! $l['est_partenaire']);
 
         $resultats = [
-            'type'           => 'VENTE',
-            'ventes'         => [],
-            'ventes_hors_caisse' => [],
-            'facture_id'     => null,
-            'facture_ref'    => null,
-            'total_ventes'   => 0,
+            'type'              => 'VENTE',
+            'ventes'            => [],
+            'ventes_hors_caisse'=> [],
+            'facture_id'        => null,
+            'facture_ref'       => null,
+            'total_ventes'      => 0,
             'total_hors_caisse' => 0,
-            'statut'         => null,
-            'caisse_id'      => null,
-            'caisse_nom'     => null,
+            'statut'            => null,
+            'caisse_id'         => null,
+            'caisse_nom'        => null,
         ];
 
         // Vente standard → EN_ATTENTE_PAIEMENT
@@ -337,8 +298,8 @@ class SouscriptionService
 
             $caisse = Caisses::find($caisseId);
 
-            $resultats['facture_id']  = $facture->id;
-            $resultats['facture_ref'] = $facture->reference;
+            $resultats['facture_id']   = $facture->id;
+            $resultats['facture_ref']  = $facture->reference;
             $resultats['total_ventes'] = $finalisation['total'];
             $resultats['statut']       = 'EN_ATTENTE_PAIEMENT';
             $resultats['caisse_id']    = $caisseId;
@@ -429,151 +390,6 @@ class SouscriptionService
     }
 
     /* ═══════════════════════════════════════════════════════════
-       COMMANDE — Panier multi-produits + récurrence
-       ═══════════════════════════════════════════════════════════ */
-
-    private function executerCommande(array $lignes, SouscriptionRequest $dto, Client $client, Utilisateur $auteur): array
-    {
-        $lignesPartenaires = array_filter($lignes, fn ($l) => $l['est_partenaire']);
-        $lignesStandards   = array_filter($lignes, fn ($l) => ! $l['est_partenaire']);
-
-        $resultats = [
-            'type'                => 'COMMANDE',
-            'commandes'           => [],
-            'commandes_hors_caisse' => [],
-            'commande_id'         => null,
-            'commande_ref'        => null,
-            'total_commandes'     => 0,
-            'total_hors_caisse'   => 0,
-        ];
-
-        // 🆕 Calcul automatique de la date de fin
-        $dateFinRecurrence = $dto->calculerDateFinRecurrence();
-
-        if (! empty($lignesStandards)) {
-            $panier = [];
-            foreach ($lignesStandards as $l) {
-                $panier[] = [
-                    'produit_id'    => $l['produit']->id,
-                    'quantite'      => $l['quantite'],
-                    'prix_unitaire' => (float) $l['produit']->prix_vente,
-                ];
-            }
-
-            $commande = $this->commandeService->creerCommande(
-                $client,
-                $panier,
-                [
-                    'mode_livraison'           => $dto->modeLivraison ?? 'RETRAIT_MAGASIN',
-                    'adresse_livraison'        => $dto->adresseLivraison,
-                    'telephone_livraison'      => $dto->telephoneLivraison ?? $client->telephone,
-                    'date_livraison_souhaitee' => $dto->dateLivraisonSouhaitee,
-                    'est_recurrente'           => $dto->estRecurrente,
-                    'recurrence_type'          => $dto->recurrenceType,
-                    'recurrence_intervalle'    => $dto->recurrenceIntervalle,
-                    'recurrence_date_fin'      => $dateFinRecurrence,   // ← Calculé auto
-                    'recurrence_nb_occurrences'=> $dto->recurrenceNbOccurrences,
-                    'notes'                    => 'Souscription DSA — panier standard',
-                    'metadata'                 => [
-                        'source' => 'DSA_SOUSCRIPTION_STANDARD',
-                        'recurrence_calculee' => [
-                            'date_debut'     => $dto->dateLivraisonSouhaitee,
-                            'date_fin'       => $dateFinRecurrence,
-                            'nb_occurrences' => $dto->recurrenceNbOccurrences,
-                            'intervalle'     => $dto->recurrenceIntervalle,
-                            'type'           => $dto->recurrenceType,
-                        ],
-                    ],
-                ]
-            );
-
-            $resultats['commande_id']  = $commande->id;
-            $resultats['commande_ref'] = $commande->reference;
-            $resultats['total_commandes'] = $commande->total;
-        }
-
-        foreach ($lignesPartenaires as $l) {
-            $c = $this->creerCommandeHorsCaisseLigne($l, $dto, $client);
-            $resultats['commandes_hors_caisse'][] = $c;
-            $resultats['total_hors_caisse'] += $c['montant_total'];
-        }
-
-        $resultats['message'] = count($lignesStandards) . ' commande(s) standard + '
-            . count($lignesPartenaires) . ' commande(s) partenaire(s).';
-
-        return $resultats;
-    }
-
-    private function creerCommandeHorsCaisseLigne(array $ligne, SouscriptionRequest $dto, Client $client): array
-    {
-        $produit = $ligne['produit'];
-        $prixUnitaire = (float) $produit->prix_vente;
-        $sousTotal    = $prixUnitaire * $ligne['quantite'];
-
-        // 🆕 Calcul auto de la date de fin
-        $dateFinRecurrence = $dto->calculerDateFinRecurrence();
-
-        $commande = CommandeClient::create([
-            'client_id'                => $client->id,
-            'statut'                   => 'EN_ATTENTE_PAIEMENT',
-            'statut_logistique'        => 'EN_ATTENTE',
-            'sous_total'               => $sousTotal,
-            'remise'                   => 0,
-            'frais_livraison'          => 0,
-            'total'                    => $sousTotal,
-            'mode_livraison'           => $dto->modeLivraison ?? 'RETRAIT_MAGASIN',
-            'adresse_livraison'        => $dto->adresseLivraison,
-            'telephone_livraison'      => $dto->telephoneLivraison ?? $client->telephone,
-            'date_livraison_souhaitee' => $dto->dateLivraisonSouhaitee,
-            'est_recurrente'           => $dto->estRecurrente,
-            'recurrence_type'          => $dto->recurrenceType,
-            'recurrence_intervalle'    => $dto->recurrenceIntervalle,
-            'recurrence_date_fin'      => $dateFinRecurrence,   // ← Calculé auto
-            'recurrence_nb_occurrences'=> $dto->recurrenceNbOccurrences,
-            'notes'                    => "Souscription DSA — produit partenaire #{$ligne['partenaire_id']} (hors-caisse)",
-            'date_commande'            => now(),
-            'metadata'                 => [
-                'source'        => 'DSA_SOUSCRIPTION_HORS_CAISSE',
-                'partenaire_id' => $ligne['partenaire_id'],
-                'stock_initial' => $ligne['stock_disponible'],
-                'recurrence_calculee' => [
-                    'date_debut'     => $dto->dateLivraisonSouhaitee,
-                    'date_fin'       => $dateFinRecurrence,
-                    'nb_occurrences' => $dto->recurrenceNbOccurrences,
-                    'intervalle'     => $dto->recurrenceIntervalle,
-                    'type'           => $dto->recurrenceType,
-                ],
-            ],
-        ]);
-
-        LigneCommande::create([
-            'commande_id'   => $commande->id,
-            'produit_id'    => $produit->id,
-            'quantite'      => $ligne['quantite'],
-            'prix_unitaire' => $prixUnitaire,
-            'remise_ligne'  => 0,
-            'total'         => $sousTotal,
-        ]);
-
-        return [
-            'produit_nom'          => $produit->nom,
-            'quantite'             => $ligne['quantite'],
-            'commande_id'          => $commande->id,
-            'commande_ref'         => $commande->reference,
-            'montant_total'        => $sousTotal,
-            'stock_disponible'     => $ligne['stock_disponible'],
-            'quantite_a_commander' => max(0, $ligne['quantite'] - $ligne['stock_disponible']),
-            'partenaire_id'        => $ligne['partenaire_id'],
-            'statut'               => $commande->statut,
-            'circuit'              => 'HORS_CAISSE',
-            'date_livraison_souhaitee' => $commande->date_livraison_souhaitee?->toDateString(),
-            'est_recurrente'       => $commande->est_recurrente,
-            'recurrence_date_fin'  => $commande->recurrence_date_fin?->toDateString(),
-            'recurrence_nb_occurrences' => $commande->recurrence_nb_occurrences,
-        ];
-    }
-
-    /* ═══════════════════════════════════════════════════════════
        ÉPARGNE
        ═══════════════════════════════════════════════════════════ */
 
@@ -587,16 +403,13 @@ class SouscriptionService
         $partenaireId = $this->resoudrePartenaire('EPARGNE', $produit->id, $dto->idPartenaire);
         $estPartenaire = $partenaireId !== null;
 
-        if ($partenaireId) {
-            $this->verifierKycProduit($client, 'EPARGNE', $produit->id, $partenaireId);
-        }
-
+        // Vérifie existence d'un compte OUVERT
         $existe = CompteEpargne::where('client_id', $client->id)
             ->where('produit_epargne_id', $produit->id)
-            ->where('statut', 'OUVERT')
+            ->whereIn('statut', ['OUVERT', 'EN_ATTENTE'])
             ->exists();
         if ($existe) {
-            throw ValidationException::withMessages(['id_produit' => 'Un compte OUVERT existe déjà pour ce produit.']);
+            throw ValidationException::withMessages(['id_produit' => 'Un compte existe déjà pour ce produit (OUVERT ou EN_ATTENTE).']);
         }
 
         $montantInitial = $dto->montantInitial ?? 0;
@@ -608,33 +421,110 @@ class SouscriptionService
 
         $succursaleId = $this->resoudreSuccursale($client, $auteur);
 
+        // 1️⃣ Créer le compte en EN_ATTENTE
         $compte = CompteEpargne::create([
             'client_id'          => $client->id,
             'produit_epargne_id' => $produit->id,
             'devise_id'          => $produit->devise_id,
             'agent_dsa_id'       => $client->agent_dsa_id,
-            'partenaire_id'      => $partenaireId,
             'succursale_id'      => $succursaleId,
             'solde'              => $montantInitial,
             'solde_bloque'       => 0,
-            'statut'             => 'OUVERT',
+            'statut'             => 'EN_ATTENTE',
             'date_ouverture'     => now()->toDateString(),
             'created_by'         => $auteur->id,
         ]);
 
+        // 2️⃣ Vérifier les règles KYC obligatoires du partenaire
+        $reglesKyc = collect();
+        if ($partenaireId) {
+            $reglesKyc = RegleKycPartenaire::where('partenaire_id', $partenaireId)
+                ->where('actif', true)
+                ->where('obligatoire', true)
+                ->applicablesA('EPARGNE', $produit->id)
+                ->get();
+        }
+
+        $besoinKyc = $reglesKyc->isNotEmpty() || ($partenaireId !== null);
+
+        if ($besoinKyc) {
+            // 3️⃣ Créer une demande OUVERTURE_COMPTE + dossier KYC
+            $demande = $this->creerDemandeOuvertureEpargne(
+                $client,
+                $compte,
+                $produit,
+                $partenaireId,
+                $auteur
+            );
+
+            return [
+                'type_operation' => 'COMPTE_EPARGNE',
+                'circuit'        => 'AVEC_KYC',
+                'statut'         => 'EN_ATTENTE_KYC',
+                'compte_id'      => $compte->id,
+                'numero_compte'  => null,
+                'produit_nom'    => $produit->nom,
+                'solde_initial'  => $montantInitial,
+                'partenaire_id'  => $partenaireId,
+                'demande_id'     => $demande->id,
+                'demande_ref'    => $demande->reference,
+                'demande_statut' => $demande->statut,
+                'kyc_requis'     => true,
+                'regles_kyc'     => $reglesKyc->map(fn ($r) => $r->only(['type_document', 'obligatoire', 'validite_jours']))->values(),
+                'message'        => "Compte épargne créé en attente. Un dossier KYC doit être complété et validé avant ouverture.",
+            ];
+        }
+
+        // Pas de KYC requis → ouverture immédiate
+        $compte->update([
+            'statut'        => 'OUVERT',
+            'numero_compte' => CompteEpargne::genererNumero($produit->code ?? 'EP'),
+        ]);
+
         return [
             'type_operation' => 'COMPTE_EPARGNE',
-            'circuit'        => $estPartenaire ? 'HORS_CAISSE' : 'STANDARD',
+            'circuit'        => 'STANDARD',
+            'statut'         => 'OUVERT',
             'compte_id'      => $compte->id,
             'numero_compte'  => $compte->numero_compte,
             'produit_nom'    => $produit->nom,
             'solde_initial'  => $montantInitial,
             'partenaire_id'  => $partenaireId,
-            'client_id'      => $client->id,
-            'client_nom'     => $client->nom_complet,
-            'statut'         => 'OUVERT',
-            'message'        => "Compte d'épargne créé : {$compte->numero_compte}",
+            'kyc_requis'     => false,
+            'message'        => "Compte d'épargne créé et ouvert : {$compte->numero_compte}",
         ];
+    }
+
+    /**
+     * Crée la Demande OUVERTURE_COMPTE + dossier KYC pour un compte épargne en attente.
+     */
+    private function creerDemandeOuvertureEpargne(
+        Client $client,
+        CompteEpargne $compte,
+        ProduitEpargne $produit,
+        ?int $partenaireId,
+        Utilisateur $auteur
+    ): Demande {
+        $workflow = app(\App\Services\Client_Kyc\WorkflowService::class);
+        $kycSvc   = app(\App\Services\Client_Kyc\KycService::class);
+
+        $demande = $workflow->creer('OUVERTURE_COMPTE', [
+            'client_id'       => $client->id,
+            'agent_dsa_id'    => $client->agent_dsa_id,
+            'partenaire_id'   => $partenaireId,
+            'produit_dsa_id'  => null, // si vous avez une table produits_dsa
+            'payload'         => [
+                'type_produit'      => 'EPARGNE',
+                'produit_epargne_id'=> $produit->id,
+                'compte_epargne_id' => $compte->id,
+                'montant_initial'   => $compte->solde,
+            ],
+        ], $auteur);
+
+        // Ouvrir un dossier KYC associé
+        $kycSvc->ouvrirDossier($client, $auteur, $auteur->agentDsa, null);
+
+        return $demande;
     }
 
     /* ═══════════════════════════════════════════════════════════
@@ -668,10 +558,9 @@ class SouscriptionService
     private function verifierKycProduit(Client $client, string $typeProduit, int $idProduit, ?int $partenaireId): void
     {
         if (! $partenaireId) return;
-
-        // Bypass si client VALIDE
         if ($client->kyc_statut === 'VALIDE') return;
 
+        // Utilise le scope JSON applicablesA
         $regles = RegleKycPartenaire::query()
             ->where('actif', true)
             ->where('obligatoire', true)
@@ -767,9 +656,9 @@ class SouscriptionService
     }
 
     /**
- * Marque la facture comme nécessitant activation SIM (sans créer l'activation).
- * L'agent verra un badge "À activer" sur la page /activations-sim.
- */
+     * Marque la facture comme nécessitant activation SIM (sans créer l'activation).
+     * L'agent verra un badge "À activer" sur la page /activations-sim.
+     */
     private function marquerFacturesPourActivationSim(array $lignesStandards, Facture $facture): void
     {
         $produitsSim = [];

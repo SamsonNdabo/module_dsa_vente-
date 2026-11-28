@@ -5,8 +5,8 @@ namespace App\Services\Campagne;
 use App\Models\AgentDsa;
 use App\Models\Campagne\CampagneAgent;
 use App\Models\Campagne\CampagneOperation;
+use App\Models\Facture;                  
 use App\Models\Utilisateur;
-use App\Models\Facture;
 use Illuminate\Support\Facades\Log;
 
 
@@ -15,15 +15,15 @@ class CampagneOperationTracker
     public function __construct(private CampagneService $campagneService) {}
 
     /**
-     * @param  Utilisateur  $auteur       L'utilisateur qui déclenche l'action (agent DSA connecté)
+     * @param  Utilisateur  $auteur       L'utilisateur qui déclenche l'action
      * @param  string       $typeOperation CREATION_CLIENT | VENTE | VISITE | PLAINTE | SUGGESTION | COLLECTE_EPARGNE
-     * @param  int          $sourceId     ID de l'entité source (client, vente, visite…)
-     * @param  array        $extra        Champs additionnels : id_produit, quantite_operation, montant_operation, date_operation
+     * @param  string|int   $sourceId     ID de l'entité source (peut être "42:7" pour une facture-produit)
+     * @param  array        $extra        id_produit, quantite_operation, montant_operation, date_operation
      */
     public function tracker(
         Utilisateur $auteur,
         string $typeOperation,
-        int $sourceId,
+        string|int $sourceId,        
         array $extra = []
     ): ?CampagneOperation {
         // 1) Retrouver l'agent DSA lié au compte connecté
@@ -33,8 +33,7 @@ class CampagneOperationTracker
             return null;
         }
 
-        // 2) Retrouver son affectation campagne ACTIVE et VALIDÉE
-        //    (on ne tient pas compte des affectations EN_ATTENTE / REJETEE / RETIREE)
+        // 2) Retrouver son affectation campagne ACTIVE
         $campagneAgent = CampagneAgent::where('id_agent', $agent->id)
             ->where('statut_affectation', 'ACTIVE')
             ->whereNull('date_fin_affectation')
@@ -50,15 +49,13 @@ class CampagneOperationTracker
                 'id_campagne'         => $campagneAgent->id_campagne,
                 'id_agent'            => $agent->id,
                 'type_operation'      => $typeOperation,
-                'id_operation_source' => $sourceId,
+                'id_operation_source' => (string) $sourceId,  
                 'id_produit'          => $extra['id_produit']          ?? null,
                 'quantite_operation'  => $extra['quantite_operation']  ?? 1,
                 'montant_operation'   => $extra['montant_operation']   ?? 0,
                 'date_operation'      => $extra['date_operation']      ?? now(),
             ]);
         } catch (\Throwable $e) {
-            // On ne casse JAMAIS la création du client / de la vente
-            // à cause d'une erreur de tracking campagne.
             Log::error('[CAMPAGNE_TRACKER] Échec enregistrement opération', [
                 'type_operation' => $typeOperation,
                 'source_id'      => $sourceId,
@@ -71,12 +68,6 @@ class CampagneOperationTracker
 
     /**
      * Enregistre les opérations VENTE d'une facture payée.
-     *
-     * - 1 opération PAR PRODUIT DISTINCT de la facture
-     * - id_operation_source = "{facture_id}:{produit_id}"
-     * - id_produit = produit_id
-     * - quantite_operation = Σ quantités du produit
-     * - montant_operation = Σ total_ttc des lignes du produit
      */
     public function trackerVenteFacture(Facture $facture, ?Utilisateur $auteur = null): void
     {
@@ -106,7 +97,7 @@ class CampagneOperationTracker
                 'produit_id' => (int) $produitId,
                 'quantite'   => (int) $lignesProduit->sum('quantite'),
                 'montant'    => (float) $lignesProduit->sum('total_ttc'),
-                'source_id'  => $facture->id . ':' . $produitId,
+                'source_id'  => $facture->id . ':' . $produitId,   // ← string "42:7"
             ])
             ->values();
 
@@ -115,7 +106,7 @@ class CampagneOperationTracker
                 $this->tracker(
                     auteur:        $auteur,
                     typeOperation: 'VENTE',
-                    sourceId:      $vente['source_id'],
+                    sourceId:      $vente['source_id'],   // ← string OK maintenant
                     extra: [
                         'id_produit'         => $vente['produit_id'],
                         'quantite_operation' => $vente['quantite'],
@@ -129,6 +120,28 @@ class CampagneOperationTracker
                     'error'      => $e->getMessage(),
                 ]);
             }
+        }
+    }
+
+    // ============================================================
+    // ✅ V2 (optionnel, à ajouter plus tard) : ANNULATION
+    // ============================================================
+    /**
+     * Annule les opérations et commissions d'une facture.
+     * À brancher sur un Observer Facture quand statut → ANNULEE.
+     */
+    public function annulerVenteFacture(Facture $facture): void
+    {
+        $operations = CampagneOperation::where('type_operation', 'VENTE')
+            ->where('id_operation_source', 'LIKE', $facture->id . ':%')
+            ->get();
+
+        foreach ($operations as $op) {
+            $op->update(['compte_dans_objectif' => false]);
+
+            \App\Models\Campagne\CommissionGeneree::where('id_operation_source', $op->id_operation_source)
+                ->where('statut', '!=', 'PAYEE')
+                ->update(['statut' => 'ANNULEE']);
         }
     }
 }

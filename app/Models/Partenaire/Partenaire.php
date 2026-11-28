@@ -10,9 +10,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsToMany;
 use App\Models\Utilisateur;
 use App\Models\Campagne\Campagne;
 use App\Models\Campagne\CommissionGeneree;
-use App\Models\Partenaire\PartenaireCommissionRecue;
 use App\Models\Produit;
-use App\models\ProduitEpargne;
+use App\Models\ProduitEpargne;
 
 class Partenaire extends Model
 {
@@ -21,22 +20,14 @@ class Partenaire extends Model
     protected $table = 'partenaires';
 
     protected $fillable = [
-        'code',
-        'nom',
-        'logo_url',
-        'nom_contact',
-        'type_partenaire',
-        'email',
-        'telephone',
-        'statut',
+        'code', 'nom', 'logo_url', 'nom_contact', 'type_partenaire',
+        'email', 'telephone', 'statut',
     ];
 
     protected $casts = [
         'type_partenaire' => 'string',
         'statut' => 'string',
     ];
-
-    // --- RELATIONS ---
 
     public function utilisateurs(): HasMany
     {
@@ -58,25 +49,24 @@ class Partenaire extends Model
         return $this->hasMany(PartenaireCommissionRecue::class, 'id_partenaire');
     }
 
-    /**
-     * Relation polymorphe via la table pivot pour les produits classiques (Stock)
-     */
     public function produitsStock(): BelongsToMany
     {
         return $this->belongsToMany(Produit::class, 'partenaire_produits', 'id_partenaire', 'id_produit')
                     ->wherePivot('type_produit', 'STOCK')
                     ->wherePivot('actif', 1)
-                    ->withPivot('date_ajout');
+                    ->withPivot(['date_ajout', 'prix_specifique', 'commission_specifique']);
     }
 
-    /**
-     * Relation polymorphe via la table pivot pour les produits d'épargne
-     */
     public function produitsEpargne(): BelongsToMany
     {
         return $this->belongsToMany(ProduitEpargne::class, 'partenaire_produits', 'id_partenaire', 'id_produit')
                     ->wherePivot('type_produit', 'EPARGNE')
                     ->wherePivot('actif', 1)
-                    ->withPivot('date_ajout');
+                    ->withPivot(['date_ajout', 'prix_specifique', 'commission_specifique']);
+    }
+
+    public function catalogue(): HasMany
+    {
+        return $this->hasMany(PartenaireProduit::class, 'id_partenaire');
     }
 }

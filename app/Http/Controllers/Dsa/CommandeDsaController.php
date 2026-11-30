@@ -41,6 +41,108 @@ class CommandeDsaController extends Controller
             ->latest('id')
             ->paginate(min($request->integer('per_page', 20), 100));
     }
+    /**
+     * POST /dsa/commandes
+     *
+     * Crée une commande DSA. La succursale est déduite automatiquement de la zone de l'agent :
+     * elle n'est jamais saisie. Le client peut être existant (client_id) ou créé à la volée
+     * (client: {...}) via la souscription DSA.
+     *
+     * Le panier (`items`) est une liste de { produit_id, quantite, prix_unitaire, partenaire_id? }.
+     * Les dates/occurrences récurrentes sont calculées par le service (CommandeOccurrence::calculerDates).
+     */
+    public function store(Request $request)
+    {
+        $this->exiger($request, 'dsa.commandes.creer');
+    
+        $data = $request->validate([
+            // Client : existant OU nouveau (créé par la souscription)
+            'client_id' => 'required_without:client|nullable|integer|exists:clients,id',
+            'client' => 'required_without:client_id|nullable|array',
+            'client.nom_complet' => 'required_with:client|string|max:255',
+            'client.telephone' => 'required_with:client|string|max:20',
+            'client.email' => 'nullable|email|max:255',
+            'client.adresse' => 'nullable|string|max:500',
+            'client.code_client' => 'nullable|string|max:50',
+    
+            // Panier
+            'items' => 'required|array|min:1',
+            'items.*.produit_id' => ['required', 'integer', Rule::exists(Produit::class, 'id')],
+            'items.*.quantite' => 'required|integer|min:1',
+            'items.*.prix_unitaire' => 'required|numeric|min:0',
+            'items.*.partenaire_id' => 'nullable|integer|exists:partenaires,id',
+    
+            // Livraison
+            'mode_livraison' => ['nullable', Rule::in(['RETRAIT_MAGASIN', 'DOMICILE', 'POINT_RELAIS'])],
+            'adresse_livraison' => 'nullable|array',
+            'telephone_livraison' => 'nullable|string|max:20',
+            'point_relais_id' => 'nullable|integer|exists:points_relais,id',
+            'date_livraison_souhaitee' => 'nullable|date|after_or_equal:today',
+    
+            // Récurrence
+            'est_recurrente' => 'nullable|boolean',
+            'recurrence_type' => ['nullable', Rule::in(['JOUR', 'SEMAINE', 'MOIS'])],
+            'recurrence_intervalle' => 'nullable|integer|min:1',
+            'recurrence_date_fin' => 'nullable|date|after:today',
+            'recurrence_nb_occurrences' => 'nullable|integer|min:1|max:60',
+    
+            // Divers
+            'notes' => 'nullable|string|max:1000',
+            'metadata' => 'nullable|array',
+    
+            // Si l'auteur n'est pas agent (superviseur/admin)
+            'agent_dsa_id' => 'nullable|integer|exists:agents_dsa,id',
+        ]);
+    
+        // Résolution / création du client
+        $client = ! empty($data['client_id'])
+            ? Client::findOrFail($data['client_id'])
+            : Client::create($data['client']);
+    
+        // Chargement des produits (le service attend des modèles Produit)
+        $produits = Produit::whereIn('id', collect($data['items'])->pluck('produit_id'))
+            ->get()
+            ->keyBy('id');
+    
+        $lignes = collect($data['items'])->map(function (array $item) use ($produits) {
+            $produit = $produits->get($item['produit_id']);
+            abort_unless($produit, 422, "Produit #{$item['produit_id']} introuvable.");
+    
+            return [
+                'produit' => $produit,
+                'quantite' => (int) $item['quantite'],
+                'prix_unitaire' => (float) $item['prix_unitaire'],
+                'partenaire_id' => $item['partenaire_id'] ?? null,
+            ];
+        })->all();
+    
+        $commande = $this->service->creer(
+            $client,
+            $lignes,
+            [
+                'mode_livraison' => $data['mode_livraison'] ?? 'RETRAIT_MAGASIN',
+                'adresse_livraison' => $data['adresse_livraison'] ?? null,
+                'telephone_livraison' => $data['telephone_livraison'] ?? null,
+                'point_relais_id' => $data['point_relais_id'] ?? null,
+                'date_livraison_souhaitee' => $data['date_livraison_souhaitee'] ?? null,
+                'est_recurrente' => $data['est_recurrente'] ?? false,
+                'recurrence_type' => $data['recurrence_type'] ?? null,
+                'recurrence_intervalle' => $data['recurrence_intervalle'] ?? 1,
+                'recurrence_date_fin' => $data['recurrence_date_fin'] ?? null,
+                'recurrence_nb_occurrences' => $data['recurrence_nb_occurrences'] ?? null,
+                'notes' => $data['notes'] ?? null,
+                'metadata' => $data['metadata'] ?? [],
+                'agent_dsa_id' => $data['agent_dsa_id'] ?? null,
+            ],
+            $request->user(),
+        );
+    
+        return response()->json([
+            'success' => true,
+            'message' => 'Commande DSA créée.',
+            'data' => $commande,
+        ], 201);
+    }
 
     /** GET /dsa/commandes/{id} : lignes, occurrences (avec leur livraison) et paiements. */
     public function show(Request $request, int $id)

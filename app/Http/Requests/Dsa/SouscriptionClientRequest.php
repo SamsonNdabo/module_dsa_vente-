@@ -3,6 +3,7 @@
 namespace App\Http\Requests\Dsa;
 
 use App\Models\ActivationSim;
+use App\Models\Produit;
 use Illuminate\Foundation\Http\FormRequest;
 use Illuminate\Validation\Rule;
 
@@ -16,7 +17,7 @@ class SouscriptionClientRequest extends FormRequest
     public function rules(): array
     {
         return [
-            'client_id'      => 'required|integer|exists:clients,id',
+            'client_id'      => ['required', 'integer', 'exists:clients,id'],
             'type_produit'   => ['required', Rule::in(['STOCK', 'EPARGNE'])],
 
             // La souscription ne gère plus que la vente.
@@ -24,10 +25,10 @@ class SouscriptionClientRequest extends FormRequest
             'mode_execution' => ['nullable', Rule::in(['AUTO', 'VENTE'])],
 
             // ─── Panier multi-produits (STOCK) ─────────────────────────────
-            'items'                 => 'required_if:type_produit,STOCK|array|min:1',
-            'items.*.id_produit'    => 'required_with:items|integer|exists:produits,id',
-            'items.*.quantite'      => 'required_with:items|integer|min:1|max:9999',
-            'items.*.id_partenaire' => 'nullable|integer|exists:partenaires,id',
+            'items'                 => ['required_if:type_produit,STOCK', 'array', 'min:1'],
+            'items.*.id_produit'    => ['required_with:items', 'integer', Rule::exists(Produit::class, 'id')],
+            'items.*.quantite'      => ['required_with:items', 'integer', 'min:1', 'max:9999'],
+            'items.*.id_partenaire' => ['nullable', 'integer', 'exists:partenaires,id'],
 
             // Produit électronique : un IMEI en stock par unité.
             'items.*.imeis'         => ['nullable', 'array'],
@@ -40,13 +41,13 @@ class SouscriptionClientRequest extends FormRequest
             'items.*.cartes_sim.*.statut'                     => ['required', Rule::in(ActivationSim::STATUTS)],
 
             // ─── Épargne ───────────────────────────────────────────────────
-            'id_produit'      => 'required_if:type_produit,EPARGNE|integer|exists:produits_epargne,id',
-            'id_partenaire'   => 'nullable|integer|exists:partenaires,id',
-            'montant_initial' => 'nullable|numeric|min:0',
+            'id_produit'      => ['required_if:type_produit,EPARGNE', 'integer', 'exists:produits_epargne,id'],
+            'id_partenaire'   => ['nullable', 'integer', 'exists:partenaires,id'],
+            'montant_initial' => ['nullable', 'numeric', 'min:0'],
 
             // ─── Vente ─────────────────────────────────────────────────────
-            'caisse_id' => 'nullable|integer|exists:caisses,id',
-            'notes'     => 'nullable|string|max:500',
+            'caisse_id' => ['nullable', 'integer', 'exists:caisses,id'],
+            'notes'     => ['nullable', 'string', 'max:500'],
         ];
     }
 
@@ -57,6 +58,7 @@ class SouscriptionClientRequest extends FormRequest
             'type_produit.in'                   => 'Type invalide.',
             'mode_execution.in'                 => 'Seule la vente est autorisée ici. Les commandes passent par le service de commandes DSA.',
             'items.required_if'                 => 'Ajoutez au moins un produit au panier.',
+            'items.*.id_produit.exists'       => 'Le produit sélectionné est introuvable.',
             'items.*.quantite.min'              => 'Quantité minimum : 1.',
             'items.*.imeis.*.regex'             => 'Un IMEI doit comporter entre 15 et 17 chiffres.',
             'items.*.cartes_sim.*.numero_telephone.required' => 'Le numéro de téléphone est obligatoire pour chaque carte SIM.',

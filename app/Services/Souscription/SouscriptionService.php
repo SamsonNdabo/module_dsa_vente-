@@ -6,6 +6,7 @@ use App\DTO\SouscriptionRequest;
 use App\Models\Caisses;
 use App\Models\Client;
 use App\Models\CompteEpargne;
+use App\Models\Demande;
 use App\Models\Facture;
 use App\Models\Kyc\KycDossier;
 use App\Models\Kyc\KycPiece;
@@ -13,12 +14,15 @@ use App\Models\LigneFacture;
 use App\Models\Paiement;
 use App\Models\Partenaire\PartenaireProduit;
 use App\Models\Produit;
+use App\Models\ProduitImei;
 use App\Models\ProduitEpargne;
-use App\Services\POSService;
-use App\Models\Kyc\RegleKycPartenaire;
 use App\Models\StockSuccursale;
 use App\Models\Utilisateur;
+use App\Models\Kyc\RegleKycPartenaire;
+use App\Services\POSService;
+use App\Services\Campagne\CampagneOperationTracker;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Validation\ValidationException;
 
 class SouscriptionService
@@ -58,7 +62,7 @@ class SouscriptionService
                 ->lockForUpdate()
                 ->findOrFail($factureId);
 
-            if (! in_array($facture->statut, ['BROUILLON', 'EN_ATTENTE_PAIEMENT'], true)) {
+            if (! in_array($facture->statut, ['BROUILLON', 'VALIDEE', 'EN_ATTENTE_PAIEMENT'], true)) {
                 throw ValidationException::withMessages([
                     'statut' => "Cette facture ne peut pas être finalisée (statut actuel : {$facture->statut}).",
                 ]);
@@ -71,13 +75,9 @@ class SouscriptionService
                 ? $this->finaliserVenteHorsCaisse($facture, $modePaiement, $montant, $notes, $auteur)
                 : $this->finaliserVenteStandard($facture, $modePaiement, $montant, $notes, $auteur);
 
-            // 🆕 ENREGISTREMENT DANS LA CAMPAGNE (même logique que POSService)
-            $facture->refresh();
-            if ($facture->statut === 'PAYEE') {
-                app(\App\Services\Campagne\CampagneOperationTracker::class)
-                    ->trackerVenteFacture($facture, $auteur);
-            }
-
+            // Campagne : l'enregistrement se fait dans POSService (validerPaiementEspeces
+            // et finaliserPaiementMobileMoney) pour les ventes standard, et une seule fois.
+            // On ne duplique PAS l'appel ici pour éviter le double comptage.
             return $result;
         });
     }
@@ -176,6 +176,89 @@ class SouscriptionService
         ];
     }
 
+    /**
+     * Finalisation STANDARD (circuit caisse) :
+     *  - étape 1 : POSService::finaliserVente() → lignes + réservation stock (statut VALIDEE)
+     *  - étape 2 : POSService::payerVente()      → sortie FIFO + crédit caisse + facture PAYEE
+     *
+     * POSService s'appuie sur auth()->user() ; l'appelant doit donc être authentifié.
+     */
+    private function finaliserVenteStandard(
+        Facture $facture,
+        string $modePaiement,
+        ?float $montant,
+        ?string $notes,
+        Utilisateur $auteur
+    ): array {
+        $facture->load(['lignes.produit', 'client']);
+
+        $caisseId = $facture->caisse_id
+            ?? ($facture->metadata['caisse_id_prevue'] ?? null)
+            ?? $this->getCaisseOuverte($auteur);
+
+        if (! $caisseId) {
+            throw ValidationException::withMessages([
+                'caisse_id' => 'Aucune caisse ouverte pour finaliser cette vente.',
+            ]);
+        }
+
+        if (! $facture->caisse_id) {
+            $facture->update(['caisse_id' => $caisseId]);
+        }
+
+        // ─────────────────────────────────────────────────────────
+        // Étape 1 : si la facture est encore en BROUILLON, enregistrer
+        // les lignes + réserver le stock via POSService.
+        // ─────────────────────────────────────────────────────────
+        if ($facture->statut === 'BROUILLON') {
+            if ($facture->lignes->isEmpty()) {
+                $panier = $facture->metadata['panier_dsa'] ?? null;
+
+                if (empty($panier)) {
+                    throw ValidationException::withMessages([
+                        'items' => 'Aucun panier transmis pour finaliser la vente (metadata.panier_dsa manquant).',
+                    ]);
+                }
+
+                $this->posService->finaliserVente($facture->id, ['panier' => $panier]);
+                $facture->refresh()->load(['lignes.produit', 'client']);
+            }
+        }
+
+        // ─────────────────────────────────────────────────────────
+        // Étape 2 : encaisser + sortir le stock + créditer la caisse
+        // ─────────────────────────────────────────────────────────
+        if (! in_array($facture->statut, ['VALIDEE', 'EN_ATTENTE_PAIEMENT'], true)) {
+            throw ValidationException::withMessages([
+                'statut' => "Facture #{$facture->id} non payable (statut {$facture->statut}).",
+            ]);
+        }
+
+        $resultat = $this->posService->payerVente($facture->id, [
+            'mode_paiement' => $modePaiement,
+            'montant'       => $montant ?? (float) $facture->total_ttc,
+            'notes'         => $notes ?? 'Finalisation souscription DSA — circuit caisse',
+        ]);
+
+        $facture->refresh();
+
+        // Écritures comptables : POSService les gère via creerEcrituresComptables()
+        // lors du paiement. On ne les recrée pas ici.
+
+        return [
+            'facture_id'    => $facture->id,
+            'facture_ref'   => $facture->reference,
+            'statut'        => $facture->statut,
+            'total'         => (float) $facture->total_ttc,
+            'montant_regle' => $facture->montant_regle ?? ($montant ?? (float) $facture->total_ttc),
+            'caisse_id'     => $caisseId,
+            'caisse_nom'    => Caisses::find($caisseId)?->nom ?? 'Caisse succursale',
+            'circuit'       => 'CAISSE',
+            'paiement'      => $resultat['paiement'] ?? null,
+            'message'       => "Vente finalisée — facture {$facture->reference} payée.",
+        ];
+    }
+
     /* ═══════════════════════════════════════════════════════════
        STOCK — Panier multi-produits (VENTE UNIQUEMENT)
        ═══════════════════════════════════════════════════════════ */
@@ -188,8 +271,6 @@ class SouscriptionService
             ]);
         }
 
-        // La souscription ne gère plus que la vente : toute demande de commande
-        // doit passer par CommandeDsaService (workflow occurrences + récurrence).
         if (! in_array($dto->modeExecution, ['VENTE', 'AUTO'], true)) {
             throw ValidationException::withMessages([
                 'mode_execution' => 'La souscription ne gère que la vente. Les commandes passent par CommandeDsaService.',
@@ -222,7 +303,6 @@ class SouscriptionService
             $stockDisponible = $stock ? (int) $stock->quantite_disponible : 0;
             $quantite = (int) $item['quantite'];
 
-            // Vente = stock immédiatement disponible obligatoire.
             if ($stockDisponible < $quantite) {
                 throw ValidationException::withMessages([
                     'items' => "Stock insuffisant pour '{$produit->nom}' : disponible {$stockDisponible}, demandé {$quantite}. "
@@ -253,16 +333,16 @@ class SouscriptionService
         $lignesStandards   = array_filter($lignes, fn ($l) => ! $l['est_partenaire']);
 
         $resultats = [
-            'type'              => 'VENTE',
-            'ventes'            => [],
-            'ventes_hors_caisse'=> [],
-            'facture_id'        => null,
-            'facture_ref'       => null,
-            'total_ventes'      => 0,
-            'total_hors_caisse' => 0,
-            'statut'            => null,
-            'caisse_id'         => null,
-            'caisse_nom'        => null,
+            'type'               => 'VENTE',
+            'ventes'             => [],
+            'ventes_hors_caisse' => [],
+            'facture_id'         => null,
+            'facture_ref'        => null,
+            'total_ventes'       => 0,
+            'total_hors_caisse'  => 0,
+            'statut'             => null,
+            'caisse_id'          => null,
+            'caisse_nom'         => null,
         ];
 
         // Vente standard → EN_ATTENTE_PAIEMENT
@@ -292,9 +372,13 @@ class SouscriptionService
                 'metadata' => array_merge($facture->metadata ?? [], [
                     'souscription_dsa' => true,
                     'caisse_id_prevue' => $caisseId,
+                    'panier_dsa'       => $panier,
+                    'agent_dsa_id'     => $auteur->agentDsa?->id,     // 🆕
+                    'zone_id'          => $auteur->agentDsa?->zone_id, // 🆕
+                    'agent_nom'        => $auteur->agentDsa?->nom,    // 🆕 (facultatif, pour audit lisible)
                 ]),
             ]);
-            // 🆕 Marquer la facture comme nécessitant activation SIM (si applicable)
+
             $this->marquerFacturesPourActivationSim($lignesStandards, $facture);
 
             $caisse = Caisses::find($caisseId);
@@ -336,7 +420,6 @@ class SouscriptionService
             ]);
         }
 
-        // Facture EN_ATTENTE_PAIEMENT (pas de caisse)
         $facture = Facture::create([
             'client_id'      => $client->id,
             'utilisateur_id' => $auteur->id,
@@ -354,11 +437,13 @@ class SouscriptionService
             'montant_du'     => $prixUnitaireTTC * $ligne['quantite'],
             'reste_a_payer'  => $prixUnitaireTTC * $ligne['quantite'],
             'notes'          => "Souscription DSA — produit partenaire #{$ligne['partenaire_id']}",
-            'metadata'       => [
+            'metadata' => [
                 'source'           => 'DSA_SOUSCRIPTION_HORS_CAISSE',
                 'partenaire_id'    => $ligne['partenaire_id'],
                 'caisse_id_prevue' => null,
                 'hors_caisse'      => true,
+                'agent_dsa_id'     => $auteur->agentDsa?->id,     // 🆕
+                'zone_id'          => $auteur->agentDsa?->zone_id, // 🆕
             ],
         ]);
 
@@ -373,20 +458,19 @@ class SouscriptionService
             'total_ttc'           => $prixUnitaireTTC * $ligne['quantite'],
         ]);
 
-        // ⚠️ RÉSERVER (PAS de sortie)
         if ($ligne['stock']) {
             $ligne['stock']->increment('quantite_reserve', $ligne['quantite']);
         }
 
         return [
-            'produit_nom'    => $produit->nom,
-            'quantite'       => $ligne['quantite'],
-            'facture_id'     => $facture->id,
-            'facture_ref'    => $facture->reference,
-            'montant_total'  => $prixUnitaireTTC * $ligne['quantite'],
-            'partenaire_id'  => $ligne['partenaire_id'],
-            'statut'         => 'EN_ATTENTE_PAIEMENT',
-            'circuit'        => 'HORS_CAISSE',
+            'produit_nom'   => $produit->nom,
+            'quantite'      => $ligne['quantite'],
+            'facture_id'    => $facture->id,
+            'facture_ref'   => $facture->reference,
+            'montant_total' => $prixUnitaireTTC * $ligne['quantite'],
+            'partenaire_id' => $ligne['partenaire_id'],
+            'statut'        => 'EN_ATTENTE_PAIEMENT',
+            'circuit'       => 'HORS_CAISSE',
         ];
     }
 
@@ -402,9 +486,7 @@ class SouscriptionService
         }
 
         $partenaireId = $this->resoudrePartenaire('EPARGNE', $produit->id, $dto->idPartenaire);
-        $estPartenaire = $partenaireId !== null;
 
-        // Vérifie existence d'un compte OUVERT
         $existe = CompteEpargne::where('client_id', $client->id)
             ->where('produit_epargne_id', $produit->id)
             ->whereIn('statut', ['OUVERT', 'EN_ATTENTE'])
@@ -422,7 +504,6 @@ class SouscriptionService
 
         $succursaleId = $this->resoudreSuccursale($client, $auteur);
 
-        // 1️⃣ Créer le compte en EN_ATTENTE
         $compte = CompteEpargne::create([
             'client_id'          => $client->id,
             'produit_epargne_id' => $produit->id,
@@ -436,7 +517,6 @@ class SouscriptionService
             'created_by'         => $auteur->id,
         ]);
 
-        // 2️⃣ Vérifier les règles KYC obligatoires du partenaire
         $reglesKyc = collect();
         if ($partenaireId) {
             $reglesKyc = RegleKycPartenaire::where('partenaire_id', $partenaireId)
@@ -449,14 +529,7 @@ class SouscriptionService
         $besoinKyc = $reglesKyc->isNotEmpty() || ($partenaireId !== null);
 
         if ($besoinKyc) {
-            // 3️⃣ Créer une demande OUVERTURE_COMPTE + dossier KYC
-            $demande = $this->creerDemandeOuvertureEpargne(
-                $client,
-                $compte,
-                $produit,
-                $partenaireId,
-                $auteur
-            );
+            $demande = $this->creerDemandeOuvertureEpargne($client, $compte, $produit, $partenaireId, $auteur);
 
             return [
                 'type_operation' => 'COMPTE_EPARGNE',
@@ -476,7 +549,6 @@ class SouscriptionService
             ];
         }
 
-        // Pas de KYC requis → ouverture immédiate
         $compte->update([
             'statut'        => 'OUVERT',
             'numero_compte' => CompteEpargne::genererNumero($produit->code ?? 'EP'),
@@ -496,9 +568,6 @@ class SouscriptionService
         ];
     }
 
-    /**
-     * Crée la Demande OUVERTURE_COMPTE + dossier KYC pour un compte épargne en attente.
-     */
     private function creerDemandeOuvertureEpargne(
         Client $client,
         CompteEpargne $compte,
@@ -513,16 +582,15 @@ class SouscriptionService
             'client_id'       => $client->id,
             'agent_dsa_id'    => $client->agent_dsa_id,
             'partenaire_id'   => $partenaireId,
-            'produit_dsa_id'  => null, // si vous avez une table produits_dsa
+            'produit_dsa_id'  => null,
             'payload'         => [
-                'type_produit'      => 'EPARGNE',
-                'produit_epargne_id'=> $produit->id,
-                'compte_epargne_id' => $compte->id,
-                'montant_initial'   => $compte->solde,
+                'type_produit'       => 'EPARGNE',
+                'produit_epargne_id' => $produit->id,
+                'compte_epargne_id'  => $compte->id,
+                'montant_initial'    => $compte->solde,
             ],
         ], $auteur);
 
-        // Ouvrir un dossier KYC associé
         $kycSvc->ouvrirDossier($client, $auteur, $auteur->agentDsa, null);
 
         return $demande;
@@ -532,7 +600,7 @@ class SouscriptionService
        HELPERS
        ═══════════════════════════════════════════════════════════ */
 
-    private function resoudrePartenaire(string $typeProduit, int $idProduit, ?int $idPartenaire): ?int
+    public function resoudrePartenaire(string $typeProduit, int $idProduit, ?int $idPartenaire): ?int
     {
         if ($idPartenaire) {
             $existe = PartenaireProduit::where('type_produit', $typeProduit)
@@ -561,7 +629,6 @@ class SouscriptionService
         if (! $partenaireId) return;
         if ($client->kyc_statut === 'VALIDE') return;
 
-        // Utilise le scope JSON applicablesA
         $regles = RegleKycPartenaire::query()
             ->where('actif', true)
             ->where('obligatoire', true)
@@ -609,7 +676,7 @@ class SouscriptionService
         }
     }
 
-    private function resoudreSuccursale(Client $client, Utilisateur $auteur): int
+    public function resoudreSuccursale(Client $client, Utilisateur $auteur): int
     {
         if ($client->agent_dsa_id) {
             $agent = \App\Models\AgentDsa::with('zone.superviseur')->find($client->agent_dsa_id);
@@ -635,7 +702,6 @@ class SouscriptionService
             ->first();
 
         if (! $caisse) {
-            // Fallback : coffre → sous-caisse physique
             $coffre = Caisses::where('succursale_id', $auteur->succursale_id)
                 ->where('statut', 'OUVERTE')
                 ->where('categorie', 'COFFRE')
@@ -655,32 +721,51 @@ class SouscriptionService
 
         return $caisse->id;
     }
-
     /**
-     * Marque la facture comme nécessitant activation SIM (sans créer l'activation).
-     * L'agent verra un badge "À activer" sur la page /activations-sim.
+     * Retourne la liste des IMEI vendables (EN_STOCK) pour un produit dans une succursale.
+     */
+    public function imeisDisponibles(Produit $produit, int $succursaleId, int $limite = 200): array
+    {
+        return ProduitImei::query()
+            ->where('produit_id', $produit->id)
+            ->where('succursale_id', $succursaleId)
+            ->where('statut', ProduitImei::STATUT_EN_STOCK)
+            ->whereNull('facture_id')
+            ->orderBy('id')
+            ->limit($limite)
+            ->get()
+            ->toArray();
+    }
+    /**
+     * Marque la facture comme nécessitant une activation SIM (sans créer l'activation).
+     * L'agent verra un badge « À activer » sur la page /activations-sim.
+     *
+     * La détection s'appuie sur le type officiel du produit (Produit::estCarteSim()),
+     * en cohérence avec l'indicateur `demande_activation` exposé par l'API produits.
      */
     private function marquerFacturesPourActivationSim(array $lignesStandards, Facture $facture): void
     {
         $produitsSim = [];
-
+    
         foreach ($lignesStandards as $l) {
             $produit = $l['produit'];
-            if (! $produit->gere_imei) continue;
-
-            $nom = strtoupper($produit->nom);
-            $estSim = str_contains($nom, 'SIM') || str_contains($nom, 'CARTE');
-            if (! $estSim) continue;
-
+    
+            // ✅ On NE filtre PAS sur gere_imei : les cartes SIM n'en gèrent pas.
+            if (! $produit->estCarteSim()) {
+                continue;
+            }
+    
             $produitsSim[] = [
                 'produit_id' => $produit->id,
                 'nom'        => $produit->nom,
                 'quantite'   => (int) $l['quantite'],
             ];
         }
-
-        if (empty($produitsSim)) return;
-
+    
+        if (empty($produitsSim)) {
+            return;
+        }
+    
         $facture->update([
             'metadata' => array_merge($facture->metadata ?? [], [
                 'activation_sim_requise' => true,

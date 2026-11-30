@@ -27,7 +27,7 @@ class SouscriptionController extends Controller
      * Liste toutes les souscriptions / ventes DSA pour l'administration
      * avec filtres (agent, succursale, client, statut, mode_paiement, dates, recherche).
      */
-    public function index(Request $request)
+   public function index(Request $request)
     {
         $this->exiger($request, 'dsa.souscriptions.superviser');
 
@@ -48,7 +48,6 @@ class SouscriptionController extends Controller
                 'client:id,nom_complet,code_client,telephone,kyc_statut',
                 'lignes.produit:id,nom,code_barre,type,gere_imei,prix_vente_TTC',
                 'paiements:id,facture_id,reference,mode_paiement,montant,statut,date_paiement',
-                'caisse:id,nom,type_caisse',
                 'succursale:id,nom',
             ])
             ->where('type_facture', 'VENTE');
@@ -75,7 +74,19 @@ class SouscriptionController extends Controller
 
         $ventes = $query->latest('id')->paginate($data['per_page'] ?? 20);
 
-        $ventes->getCollection()->transform(function (Facture $facture) {
+        $deviseIds = $ventes->getCollection()
+            ->pluck('devise_id')
+            ->filter()
+            ->unique()
+            ->values();
+
+        $devises = $deviseIds->isNotEmpty()
+            ? \App\Models\Devise::whereIn('id', $deviseIds)
+                ->get(['id', 'code', 'nom', 'symbole', 'position_symbole'])
+                ->keyBy('id')
+            : collect();
+
+        $ventes->getCollection()->transform(function (Facture $facture) use ($devises) {
             $facture->lignes->each(function ($ligne) {
                 $imeiIds = $ligne->imeis_utilises ?? [];
                 if (is_string($imeiIds)) {
@@ -85,6 +96,11 @@ class SouscriptionController extends Controller
                 $ligne->setAttribute('demande_activation', (bool) ($ligne->produit?->estCarteSim() ?? false));
             });
 
+            $devise = $facture->devise_id ? $devises->get($facture->devise_id) : null;
+
+            $facture->setRelation('devise', $devise);
+            $facture->setAttribute('code_devise', $devise?->code);
+            $facture->setAttribute('symbole_devise', $devise?->symbole);
             $facture->setAttribute('activation_sim_requise', (bool) ($facture->metadata['activation_sim_requise'] ?? false));
             $facture->setAttribute('circuit', $facture->metadata['hors_caisse'] ?? false ? 'HORS_CAISSE' : 'CAISSE');
             $facture->setAttribute('agent_dsa_id', $facture->metadata['agent_dsa_id'] ?? null);
@@ -341,12 +357,12 @@ class SouscriptionController extends Controller
     public function mesVentes(Request $request)
     {
         $this->exiger($request, 'dsa.souscriptions.view');
-    
+
         $user = $request->user();
-    
+
         // L'agent peut ne pas avoir de profil DSA (superviseur/admin) : on gère les deux cas.
         $agentId = $user->agentDsa?->id;
-    
+
         $data = $request->validate([
             'du'            => 'nullable|date',
             'au'            => 'nullable|date|after_or_equal:du',
@@ -356,17 +372,17 @@ class SouscriptionController extends Controller
             'q'             => 'nullable|string|max:100',
             'per_page'      => 'nullable|integer|min:1|max:100',
         ]);
-    
+
         $query = Facture::query()
             ->with([
                 'client:id,nom_complet,code_client,telephone',
+                'lignes:id,facture_id,produit_id,stock_succursale_id,quantite,prix_unitaire_ht,prix_unitaire_ttc,remise_ligne,type_remise_ligne,total_ht,total_ttc,imeis_utilises,notes',
                 'lignes.produit:id,nom,code_barre,type,gere_imei,prix_vente_TTC',
                 'paiements:id,facture_id,reference,mode_paiement,montant,statut,date_paiement',
-                'caisse:id,nom,type_caisse',
                 'succursale:id,nom',
             ])
             ->where('type_facture', 'VENTE');
-    
+
         // ── Périmètre : ventes de l'agent, ou de sa succursale si superviseur/admin ──
         if ($agentId) {
             $query->where(function ($q) use ($agentId, $user) {
@@ -382,7 +398,7 @@ class SouscriptionController extends Controller
             // Pas de périmètre : uniquement ses propres ventes
             $query->where('utilisateur_id', $user->id);
         }
-    
+
         // ── Filtres ──
         $query
             ->when($request->filled('du'), fn ($q) => $q->whereDate('date_facture', '>=', $data['du']))
@@ -398,9 +414,9 @@ class SouscriptionController extends Controller
                         ->orWhereHas('client', fn ($c) => $c->where('nom_complet', 'like', '%' . $data['q'] . '%'));
                 });
             });
-    
+
         $ventes = $query->latest('id')->paginate($data['per_page'] ?? 20);
-    
+
         // ── Enrichissement des lignes (IMEI utilisés + indicateur d'activation) ──
         $ventes->getCollection()->transform(function (Facture $facture) {
             $facture->lignes->each(function ($ligne) {
@@ -411,13 +427,13 @@ class SouscriptionController extends Controller
                 $ligne->setAttribute('nb_imeis', is_array($imeiIds) ? count($imeiIds) : 0);
                 $ligne->setAttribute('demande_activation', (bool) ($ligne->produit?->estCarteSim() ?? false));
             });
-    
+
             $facture->setAttribute('activation_sim_requise', (bool) ($facture->metadata['activation_sim_requise'] ?? false));
             $facture->setAttribute('circuit', $facture->metadata['hors_caisse'] ?? false ? 'HORS_CAISSE' : 'CAISSE');
-    
+
             return $facture;
         });
-    
+
         return response()->json([
             'success' => true,
             'data'    => $ventes,

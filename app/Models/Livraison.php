@@ -3,12 +3,13 @@
 
 namespace App\Models;
 
+use App\Traits\HasVisibilityScope;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 
 class Livraison extends Model
 {
-    use HasFactory;
+    use HasFactory, HasVisibilityScope;
 
     protected $table = 'livraisons';
 
@@ -30,7 +31,7 @@ class Livraison extends Model
         'preuve_livraison',
         'motif_echec',
         'livreur_id',
-        'succursale_id'
+        'succursale_id',
     ];
 
     protected $casts = [
@@ -41,18 +42,18 @@ class Livraison extends Model
         'date_livraison_estimee' => 'datetime',
         'date_livraison_reelle' => 'datetime',
         'created_at' => 'datetime',
-        'updated_at' => 'datetime'
+        'updated_at' => 'datetime',
     ];
 
     protected $attributes = [
         'historique_statuts' => '[]',
-        'preuve_livraison' => '[]'
+        'preuve_livraison' => '[]',
     ];
 
     // =============================================
     // RELATIONS
     // =============================================
-    
+
     public function commande()
     {
         return $this->belongsTo(CommandeClient::class, 'commande_id');
@@ -72,145 +73,35 @@ class Livraison extends Model
     {
         return $this->belongsTo(Succursale::class);
     }
-
-    // =============================================
-    // ACCESSORS & MUTATORS
-    // =============================================
     
-    // /**
-    //  * Récupérer l'historique des statuts
-    //  */
-    // public function getHistoriqueStatutsAttribute($value)
-    // {
-    //     if (is_null($value)) {
-    //         return [];
-    //     }
-        
-    //     if (is_string($value)) {
-    //         $decoded = json_decode($value, true);
-    //         return is_array($decoded) ? $decoded : [];
-    //     }
-        
-    //     return is_array($value) ? $value : [];
-    // }
-
-    // /**
-    //  * Définir l'historique des statuts
-    //  */
-    // public function setHistoriqueStatutsAttribute($value)
-    // {
-    //     // Si c'est une chaîne JSON valide, on la garde
-    //     if (is_string($value) && json_decode($value) !== null) {
-    //         $this->attributes['historique_statuts'] = $value;
-    //         return;
-    //     }
-        
-    //     // Si c'est un tableau, on l'encode en JSON
-    //     if (is_array($value)) {
-    //         $this->attributes['historique_statuts'] = json_encode($value, JSON_UNESCAPED_UNICODE);
-    //         return;
-    //     }
-        
-    //     // Sinon, on met un tableau vide
-    //     $this->attributes['historique_statuts'] = '[]';
-    // }
-
-    // /**
-    //  * Récupérer la preuve de livraison
-    //  */
-    // public function getPreuveLivraisonAttribute($value)
-    // {
-    //     if (is_null($value)) {
-    //         return [];
-    //     }
-        
-    //     if (is_string($value)) {
-    //         $decoded = json_decode($value, true);
-    //         return is_array($decoded) ? $decoded : [];
-    //     }
-        
-    //     return is_array($value) ? $value : [];
-    // }
-
-    // /**
-    //  * Définir la preuve de livraison
-    //  */
-    // public function setPreuveLivraisonAttribute($value)
-    // {
-    //     if (is_string($value) && json_decode($value) !== null) {
-    //         $this->attributes['preuve_livraison'] = $value;
-    //         return;
-    //     }
-        
-    //     if (is_array($value)) {
-    //         $this->attributes['preuve_livraison'] = json_encode($value, JSON_UNESCAPED_UNICODE);
-    //         return;
-    //     }
-        
-    //     $this->attributes['preuve_livraison'] = '[]';
-    // }
-
-    // /**
-    //  * Récupérer l'adresse de livraison
-    //  */
-    // public function getAdresseLivraisonAttribute($value)
-    // {
-    //     if (is_null($value)) {
-    //         return [];
-    //     }
-        
-    //     if (is_string($value)) {
-    //         $decoded = json_decode($value, true);
-    //         return is_array($decoded) ? $decoded : ['adresse' => $value];
-    //     }
-        
-    //     return is_array($value) ? $value : [];
-    // }
-
-    // /**
-    //  * Définir l'adresse de livraison
-    //  */
-    // public function setAdresseLivraisonAttribute($value)
-    // {
-    //     if (is_string($value)) {
-    //         // Si c'est une chaîne, on la stocke comme adresse simple
-    //         $this->attributes['adresse_livraison'] = json_encode(['adresse' => $value], JSON_UNESCAPED_UNICODE);
-    //         return;
-    //     }
-        
-    //     if (is_array($value)) {
-    //         $this->attributes['adresse_livraison'] = json_encode($value, JSON_UNESCAPED_UNICODE);
-    //         return;
-    //     }
-        
-    //     $this->attributes['adresse_livraison'] = '{}';
-    // }
+    public function factures()
+    {
+        return $this->hasMany(Facture::class, 'livraison_id');
+    }
 
     // =============================================
     // MÉTHODES MÉTIER
     // =============================================
-    
 
     /**
-     * Ajouter un historique de statut (VERSION SIMPLIFIÉE)
+     * Ajouter un historique de statut
      */
-       public function ajouterHistorique(
-    string $statut,
-    string $description
-): void {
+    public function ajouterHistorique(
+        string $statut,
+        string $description
+    ): void {
+        $historique = $this->historique_statuts ?? [];
 
-    $historique = $this->historique_statuts ?? [];
+        $historique[] = [
+            'date' => now()->toDateTimeString(),
+            'statut' => $statut,
+            'description' => $description,
+        ];
 
-    $historique[] = [
-        'date' => now()->toDateTimeString(),
-        'statut' => $statut,
-        'description' => $description,
-    ];
+        $this->historique_statuts = $historique;
+        $this->save();
+    }
 
-    $this->historique_statuts = $historique;
-
-    $this->save();
-}
     /**
      * Marquer la livraison comme prise en charge
      */
@@ -219,7 +110,7 @@ class Livraison extends Model
         $this->statut = 'PRISE_EN_CHARGE';
         $this->date_pris_en_charge = now();
         $this->save();
-        
+
         $this->ajouterHistorique('PRISE_EN_CHARGE', 'Livraison prise en charge');
     }
 
@@ -230,14 +121,15 @@ class Livraison extends Model
     {
         $this->statut = 'LIVREE';
         $this->date_livraison_reelle = now();
-        
-        // Mettre à jour la preuve
-        $preuveExistante = $this->preuve_livraison;
-        $preuveExistante = array_merge($preuveExistante, $preuve);
-        $this->attributes['preuve_livraison'] = json_encode($preuveExistante, JSON_UNESCAPED_UNICODE);
-        
+
+        $preuveExistante = $this->preuve_livraison ?? [];
+        $this->preuve_livraison = array_merge(
+            is_array($preuveExistante) ? $preuveExistante : [],
+            $preuve
+        );
+
         $this->save();
-        
+
         $this->ajouterHistorique('LIVREE', 'Livraison effectuée avec succès');
     }
 
@@ -249,28 +141,28 @@ class Livraison extends Model
         $this->statut = 'ECHOUEE';
         $this->motif_echec = $motif;
         $this->save();
-        
+
         $this->ajouterHistorique('ECHOUEE', "Échec de livraison: {$motif}");
     }
 
     /**
      * Annuler la livraison
      */
-    public function annuler(string $motif = null): void
+    public function annuler(?string $motif = null): void
     {
-        if (in_array($this->statut, ['LIVREE', 'ANNULEE'])) {
+        if (in_array($this->statut, ['LIVREE', 'ANNULEE'], true)) {
             return;
         }
-    
+
         $this->statut = 'ANNULEE';
-    
+
         $this->ajouterHistorique(
             'ANNULEE',
             $motif
                 ? "Livraison annulée : {$motif}"
                 : "Livraison annulée suite à l'annulation de la commande"
         );
-    
+
         $this->save();
     }
 
@@ -284,8 +176,11 @@ class Livraison extends Model
             $this->transporteur = $transporteur;
         }
         $this->save();
-        
-        $this->ajouterHistorique('SUIVI_MIS_A_JOUR', "Numéro de suivi: {$numeroSuivi}" . ($transporteur ? " - {$transporteur}" : ''));
+
+        $this->ajouterHistorique(
+            'SUIVI_MIS_A_JOUR',
+            "Numéro de suivi: {$numeroSuivi}" . ($transporteur ? " - {$transporteur}" : '')
+        );
     }
 
     /**
@@ -293,7 +188,7 @@ class Livraison extends Model
      */
     public function getDernierStatutAttribute(): ?array
     {
-        $historique = $this->historique_statuts;
+        $historique = $this->historique_statuts ?? [];
         return !empty($historique) ? end($historique) : null;
     }
 }

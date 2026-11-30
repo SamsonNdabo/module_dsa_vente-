@@ -24,16 +24,18 @@ class LivraisonDsaController extends Controller
     {
         $this->exiger($request, 'dsa.livraisons.view');
 
-        $statut = (string) $request->input('statut', 'EN_ATTENTE');
+        $statut = strtoupper((string) $request->input('statut', 'EN_ATTENTE'));
+        $terme = trim((string) $request->input('q', ''));
 
         $query = $this->service->visiblesPour($request->user())
             ->with(['client:id,nom_complet,code_client,telephone'])
-            ->when($statut !== 'TOUS', fn ($q) => $q->where('statut', $statut))
+            ->when($statut !== '' && $statut !== 'TOUS', fn ($q) => $q->where('statut', $statut))
             ->when($request->filled('occurrence_id'), fn ($q) => $q->where('occurrence_id', $request->integer('occurrence_id')))
-            ->when($request->filled('q'), function ($q) use ($request) {
-                $terme = $request->string('q');
-                $q->where(fn ($sub) => $sub->where('reference', 'like', "%{$terme}%")
-                    ->orWhere('nom_destinataire', 'like', "%{$terme}%"));
+            ->when($terme !== '', function ($q) use ($terme) {
+                $q->where(function ($sub) use ($terme) {
+                    $sub->where('reference', 'like', "%{$terme}%")
+                        ->orWhere('nom_destinataire', 'like', "%{$terme}%");
+                });
             });
 
         return $query->latest('id')->paginate(min($request->integer('per_page', 20), 100));

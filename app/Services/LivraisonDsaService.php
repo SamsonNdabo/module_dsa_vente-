@@ -300,6 +300,26 @@ class LivraisonDsaService
             throw $e;
         }
     }
+    public function exigerAcces(Livraison $livraison, ?Utilisateur $user): void
+    {
+        if (! $user) {
+            throw new \Illuminate\Auth\Access\AuthorizationException('Utilisateur non authentifié.');
+        }
+
+        if ($user->hasRole(['SUPER_ADMIN'])) {
+            return;
+        }
+
+        $autorise = $this->visiblesPour($user)
+            ->whereKey($livraison->id)
+            ->exists();
+
+        if (! $autorise) {
+            throw new \Illuminate\Auth\Access\AuthorizationException(
+                "Vous n'êtes pas autorisé à accéder à cette livraison."
+            );
+        }
+    }
 
     /**
      * Écritures comptables — UNIQUEMENT pour les produits NON partenaires.
@@ -423,5 +443,35 @@ class LivraisonDsaService
         }
 
         return $query->latest('id');
+    }
+    
+    public function visiblesPour(Utilisateur $user)
+    {
+        $query = Livraison::query();
+
+        // Si le modèle Livraison utilise le trait HasVisibilityScope :
+        if (method_exists(Livraison::class, 'scopeVisiblePour')) {
+            return $query->visiblePour($user);
+        }
+
+        // Fallback si Livraison n'utilise pas HasVisibilityScope
+        if ($user->hasRole(['SUPER_ADMIN'])) {
+            return $query;
+        }
+
+        if ($user->hasRole(['SUPERVISEUR', 'CHEF_AGENCE'])) {
+            return $query->where(function ($q) use ($user) {
+                $q->where('superviseur_id', $user->id);
+                if ($user->succursale_id) {
+                    $q->orWhere('succursale_id', $user->succursale_id);
+                }
+            });
+        }
+
+        if ($user->hasRole(['AGENT_DSA'])) {
+            return $query->where('utilisateur_id', $user->id);
+        }
+
+        return $query->whereRaw('1 = 0');
     }
 }

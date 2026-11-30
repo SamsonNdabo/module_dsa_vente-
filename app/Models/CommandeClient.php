@@ -184,6 +184,10 @@ class CommandeClient extends Model
     {
         return $this->hasMany(Paiement::class, 'commande_id');
     }
+        public function occurrences()
+    {
+        return $this->hasMany(self::class, 'commande_parent_id'); // adaptez la clé étrangère si besoin
+    }
 
     // =============================================
     // ACCESSORS

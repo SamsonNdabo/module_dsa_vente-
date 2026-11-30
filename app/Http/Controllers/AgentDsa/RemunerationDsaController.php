@@ -31,6 +31,7 @@ class RemunerationDsaController extends Controller
         return $remuneration->load([
             'agentDsa.utilisateur',
             'commission',
+            'commissionPartenaire',
             'transactionEpargne',
             'partenaire',
             'produit',
@@ -66,37 +67,43 @@ class RemunerationDsaController extends Controller
         return response()->json($this->service->payerMasse((int) $data['agent_dsa_id'], $data['periode'], (int) $data['devise_id'], auth()->id()));
     }
 
+
     /** Résumé d'un agent sur une période (dashboard) */
     public function resume(Request $r)
     {
         $data = $r->validate([
-            'agent_dsa_id' => 'required|exists:agents_dsa,id',
-            'periode'      => 'required|string|size:7',
+            'agent_dsa_id' => ['required', 'integer', 'exists:agents_dsa,id'],
+            'periode'      => ['required', 'string', 'regex:/^\d{4}-(0[1-9]|1[0-2])$/'],
         ]);
 
-        $parDevise = RemunerationDsa::where('agent_dsa_id', $data['agent_dsa_id'])
-            ->where('periode', $data['periode'])
+        $parDevise = RemunerationDsa::query()
+            ->where('remunerations_dsa.agent_dsa_id', $data['agent_dsa_id'])
+            ->where('remunerations_dsa.periode', $data['periode'])
             ->join('devise', 'devise.id', '=', 'remunerations_dsa.devise_id')
-            ->select(
+            ->select([
                 'devise.id AS devise_id',
                 'devise.code',
                 'devise.symbole',
                 DB::raw('COUNT(*) AS nb_remunerations'),
-                DB::raw('SUM(montant_du)   AS montant_du'),
-                DB::raw('SUM(montant_paye) AS montant_paye'),
-                DB::raw("SUM(CASE WHEN provisoire = 1 AND statut IN ('CALCULEE','VALIDEE') THEN 1 ELSE 0 END) AS nb_provisoires") 
-            )
+                DB::raw('SUM(remunerations_dsa.montant_du)   AS montant_du'),
+                DB::raw('SUM(remunerations_dsa.montant_paye) AS montant_paye'),
+                DB::raw("SUM(CASE
+                            WHEN remunerations_dsa.provisoire = 1
+                            AND remunerations_dsa.statut IN ('CALCULEE','VALIDEE')
+                            THEN 1 ELSE 0 END) AS nb_provisoires"),
+            ])
             ->groupBy('devise.id', 'devise.code', 'devise.symbole')
+            ->orderBy('devise.code')
             ->get()
-            ->map(fn($row) => [
-                'devise_id'     => (int) $row->devise_id,
-                'devise'         => $row->code,
-                'symbole'        => $row->symbole,
+            ->map(fn ($row) => [
+                'devise_id'        => (int) $row->devise_id,
+                'devise'           => $row->code,
+                'symbole'          => $row->symbole,
                 'nb_remunerations' => (int) $row->nb_remunerations,
                 'nb_provisoires'   => (int) $row->nb_provisoires,
-                'montant_du'     => round((float) $row->montant_du, 4),
-                'montant_paye'   => round((float) $row->montant_paye, 4),
-                'reste_a_payer'  => round((float) $row->montant_du - (float) $row->montant_paye, 4),
+                'montant_du'       => round((float) $row->montant_du, 2),
+                'montant_paye'     => round((float) $row->montant_paye, 2),
+                'reste_a_payer'    => round((float) $row->montant_du - (float) $row->montant_paye, 2),
             ]);
 
         return response()->json([

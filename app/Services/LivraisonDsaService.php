@@ -12,6 +12,8 @@ use App\Models\StockSuccursale;
 use App\Models\Utilisateur;
 use App\Services\Campagne\CampagneOperationTracker;
 use App\Services\ImeiService;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -24,6 +26,90 @@ class LivraisonDsaService
         private ImeiService $imeiService,
         private \App\Services\EcritureService $ecritureService,
     ) {}
+
+    /* ═══════════════════════════════════════════════════════════
+       1. PÉRIMÈTRE ET ACCÈS
+       ═══════════════════════════════════════════════════════════ */
+
+    /**
+     * Livraisons visibles pour l'utilisateur (périmètre DSA).
+     */
+    public function visiblesPour(Utilisateur $user): Builder
+    {
+        $requete = Livraison::query()->whereNotNull('commande_id');
+
+        // 1. SUPER_ADMIN / permission globale : tout
+        if ($user->hasRole(['SUPER_ADMIN']) || $user->hasPermission('dsa.livraisons.superviser')) {
+            return $requete;
+        }
+
+        // 2. Agent DSA : livraisons de la succursale de son agent (zone)
+        $agent = $user->agentDsa;
+
+        if ($agent) {
+            $succursaleId = $agent->loadMissing('zone')->zone?->succursale_id;
+
+            return $succursaleId
+                ? $requete->where('succursale_id', $succursaleId)
+                : $requete->whereRaw('1 = 0');
+        }
+
+        // 3. Superviseur / chef d'agence : livraisons de sa succursale
+        if ($user->hasRole(['SUPERVISEUR', 'CHEF_AGENCE']) && $user->succursale_id) {
+            return $requete->where('succursale_id', $user->succursale_id);
+        }
+
+        // 4. Sinon : rien
+        return $requete->whereRaw('1 = 0');
+    }
+
+    /**
+     * Récupère une livraison visible pour l'utilisateur (ou 404).
+     */
+    public function livraisonVisible(Utilisateur $user, int $id): Livraison
+    {
+        return $this->visiblesPour($user)->findOrFail($id);
+    }
+
+    /**
+     * Contrôle d'accès à UNE livraison (lecture comme écriture).
+     */
+    public function exigerAcces(Livraison $livraison, Utilisateur $user): void
+    {
+        if ($user->hasRole(['SUPER_ADMIN']) || $user->hasPermission('dsa.livraisons.superviser')) {
+            return;
+        }
+
+        $agent = $user->agentDsa;
+
+        if ($agent) {
+            if (! $agent->estActif()) {
+                throw new AuthorizationException("Votre profil agent n'est pas actif.");
+            }
+
+            $succursaleId = $agent->loadMissing('zone')->zone?->succursale_id;
+
+            if (! $succursaleId || (int) $livraison->succursale_id !== (int) $succursaleId) {
+                throw new AuthorizationException('Cette livraison appartient à une autre succursale.');
+            }
+
+            return;
+        }
+
+        if ($user->hasRole(['SUPERVISEUR', 'CHEF_AGENCE']) && $user->succursale_id) {
+            if ((int) $livraison->succursale_id !== (int) $user->succursale_id) {
+                throw new AuthorizationException('Cette livraison est hors de votre périmètre.');
+            }
+
+            return;
+        }
+
+        throw new AuthorizationException('Cette livraison est hors de votre périmètre.');
+    }
+
+    /* ═══════════════════════════════════════════════════════════
+       2. PRÉPARATION APRÈS PAIEMENT
+       ═══════════════════════════════════════════════════════════ */
 
     public function preparerApresPaiement(Facture $facture, Utilisateur $agent): ?Livraison
     {
@@ -46,432 +132,223 @@ class LivraisonDsaService
         });
     }
 
+    /* ═══════════════════════════════════════════════════════════
+       3. LIVRAISON (clôture)
+       ═══════════════════════════════════════════════════════════ */
+
     /**
      * Marque une livraison comme LIVREE.
      *
-     * Reproduit EXACTEMENT la logique de SouscriptionService::executerVente() :
-     * - Produits partenaires     → sortie de stock, PAS d'écriture comptable
-     * - Produits non partenaires → sortie de stock + ÉCRITURE comptable
-     *
-     * La sortie passe par le système centralisé :
-     *   StockSuccursale::expedier() → LotStockService::consommerLots()
+     * TRANSACTIONNALITÉ : tout est atomique. Les fichiers uploadés sont supprimés
+     * du disque en cas d'échec de la transaction (rollback disque).
      *
      * @param  UploadedFile[]  $fichiers
      */
     public function livrer(Livraison $livraison, array $fichiers, ?string $notes, Utilisateur $auteur): Livraison
     {
         if ($livraison->statut === 'LIVREE') {
-            throw ValidationException::withMessages([
-                'statut' => 'Cette livraison est déjà marquée comme livrée.',
-            ]);
+            throw ValidationException::withMessages(['statut' => 'Livraison déjà clôturée.']);
         }
 
         if (empty($fichiers)) {
-            throw ValidationException::withMessages([
-                'fichiers' => 'Au moins une preuve (photo / PDF) est obligatoire.',
-            ]);
+            throw ValidationException::withMessages(['fichiers' => 'Au moins une preuve de livraison est obligatoire.']);
         }
 
-        return DB::transaction(function () use ($livraison, $fichiers, $notes, $auteur) {
-            $livraison = Livraison::lockForUpdate()->findOrFail($livraison->id);
+        $cheminsUploades = [];
 
-            $facture = Facture::where('livraison_id', $livraison->id)
-                ->lockForUpdate()
-                ->first();
+        try {
+            return DB::transaction(function () use ($livraison, $fichiers, $notes, $auteur, &$cheminsUploades) {
+                $livraison = Livraison::lockForUpdate()->findOrFail($livraison->id);
 
-            if (! $facture) {
-                throw ValidationException::withMessages([
-                    'facture' => 'Aucune facture liée à cette livraison.',
-                ]);
-            }
+                if ($livraison->statut === 'LIVREE') {
+                    throw ValidationException::withMessages(['statut' => 'Livraison déjà clôturée.']);
+                }
 
-            // ═══════════════════════════════════════════════════════════
-            // 1. SORTIE DE STOCK — MÊME LOGIQUE QUE LA VENTE
-            // ═══════════════════════════════════════════════════════════
-            $this->executerSortieStock($facture, $auteur);
+                $commande = $livraison->commande()->with(['lignes.produit', 'succursaleAssignee.entite'])->first();
 
-            // ═══════════════════════════════════════════════════════════
-            // 2. ÉCRITURES COMPTABLES — UNIQUEMENT PRODUITS NON PARTENAIRES
-            // ═══════════════════════════════════════════════════════════
-            $this->creerEcrituresNonPartenaires($facture, $auteur);
+                if (! $commande) {
+                    throw ValidationException::withMessages(['commande' => 'Commande introuvable pour cette livraison.']);
+                }
 
-            // ═══════════════════════════════════════════════════════════
-            // 3. STOCKAGE DES PREUVES
-            // ═══════════════════════════════════════════════════════════
-            $preuves = [];
-            foreach ($fichiers as $fichier) {
-                $chemin = $fichier->store("dsa/livraisons/{$livraison->id}", 'local');
+                $succursaleId = $livraison->succursale_id ?? $commande->succursale_assignee_id;
 
-                $preuves[] = [
-                    'fichier_ref' => $chemin,
-                    'mime_type' => $fichier->getMimeType(),
-                    'taille_octets' => $fichier->getSize(),
-                    'nom_original' => $fichier->getClientOriginalName(),
-                    'uploaded_at' => now()->toDateTimeString(),
-                    'uploaded_by' => $auteur->id,
-                ];
-            }
+                if (! $succursaleId) {
+                    throw ValidationException::withMessages(['succursale' => 'Succursale introuvable pour la livraison.']);
+                }
 
-            // ═══════════════════════════════════════════════════════════
-            // 4. MARQUAGE LIVREE
-            // ═══════════════════════════════════════════════════════════
-            $livraison->marquerLivreeDsa([
-                'fichiers' => $preuves,
-                'notes' => $notes,
-                'agent_id' => $auteur->id,
-                'agent_nom' => $auteur->nom_complet,
-                'sortie_stock_effectuee' => true,
-                'ecritures_creees' => true,
-            ], $notes);
+                $produitsPartenaires = ($commande->metadata['circuit'] ?? null) === 'HORS_CAISSE';
+                $entite = $commande->succursaleAssignee?->entite;
 
-            $facture->update([
-                'statut_logistique' => 'LIVREE',
-                'metadata' => array_merge($facture->metadata ?? [], [
-                    'sortie_differee' => false,
-                    'sortie_effectuee_at' => now()->toDateTimeString(),
-                ]),
-            ]);
+                foreach ($commande->lignes as $ligne) {
+                    $produit = $ligne->produit;
+                    if (! $produit) {
+                        continue;
+                    }
 
-            // Suivi campagne
-            try {
-                app(CampagneOperationTracker::class)->trackerVenteFacture($facture->refresh(), $auteur);
-            } catch (\Throwable $e) {
-                Log::warning('[LivraisonDsa] tracking campagne échoué', [
-                    'facture_id' => $facture->id,
-                    'error' => $e->getMessage(),
-                ]);
-            }
+                    $stock = StockSuccursale::where('succursale_id', $succursaleId)
+                        ->where('produit_id', $ligne->produit_id)
+                        ->lockForUpdate()
+                        ->first();
 
-            $auteur->logAudit('LIVRAISON_DSA_EFFECTUEE', null, [
-                'livraison_id' => $livraison->id,
-                'reference' => $livraison->reference,
-                'facture_id' => $facture->id,
-                'fichiers' => count($preuves),
-            ]);
+                    if (! $stock) {
+                        throw ValidationException::withMessages([
+                            'stock' => "Aucun stock enregistré pour « {$produit->nom} ».",
+                        ]);
+                    }
 
-            return $livraison->fresh();
-        });
-    }
+                    if ($stock->quantite_reserve < $ligne->quantite) {
+                        throw ValidationException::withMessages([
+                            'stock' => "Réservation insuffisante pour « {$produit->nom} » ".
+                                "(réservé : {$stock->quantite_reserve}, demandé : {$ligne->quantite}).",
+                        ]);
+                    }
 
-    /**
-     * Sortie de stock — même logique que SouscriptionService::sortirStockHorsCaisse()
-     * mais appliquée à TOUTES les lignes de la facture (partenaires et non partenaires).
-     *
-     * Passe par :
-     *   StockSuccursale::expedier()  →  LotStockService::consommerLots()
-     */
-    private function executerSortieStock(Facture $facture, Utilisateur $auteur): void
-    {
-        // Éviter double sortie si déjà faite
-        if ($facture->metadata['sortie_effectuee'] ?? false) {
-            return;
-        }
+                    $imeiIds = [];
+                    if ($produit->gere_imei) {
+                        $imeiIds = $commande->occurrences()
+                            ->get()
+                            ->flatMap(fn ($o) => $o->details['imeis'][$ligne->id] ?? [])
+                            ->map(fn ($i) => (int) $i)
+                            ->filter()
+                            ->unique()
+                            ->values()
+                            ->all();
+                    }
 
-        $facture->load('lignes.produit');
+                    $options = [
+                        'demande_parent_id' => $commande->id,
+                        'reference_document' => $commande->reference,
+                        'raison' => "Livraison {$livraison->reference} — commande {$commande->reference}",
+                        'type_expedition' => 'COMMANDE_DSA_LIVRAISON',
+                        'responsable_id' => $auteur->id,
+                        'metadata' => [
+                            'source' => 'DSA_LIVRAISON',
+                            'commande_id' => $commande->id,
+                            'livraison_id' => $livraison->id,
+                            'ligne_commande_id' => $ligne->id,
+                        ],
+                    ];
 
-        foreach ($facture->lignes as $ligne) {
-            $produit = $ligne->produit;
+                    if ($produit->gere_imei && $imeiIds) {
+                        $imeis = ProduitImei::whereIn('id', $imeiIds)
+                            ->where('commande_id', $commande->id)
+                            ->whereIn('statut', [ProduitImei::STATUT_EN_PREPARATION, ProduitImei::STATUT_RESERVE, ProduitImei::STATUT_EXPEDIE])
+                            ->lockForUpdate()
+                            ->get();
 
-            if (! $produit) {
-                throw ValidationException::withMessages([
-                    'stock' => "Produit introuvable pour la ligne #{$ligne->id}.",
-                ]);
-            }
+                        if ($imeis->count() !== count($imeiIds)) {
+                            throw ValidationException::withMessages([
+                                'imeis' => "« {$produit->nom} » : IMEI introuvables pour la livraison.",
+                            ]);
+                        }
+                    }
 
-            // Récupérer le stock de la succursale
-            $stock = StockSuccursale::where('succursale_id', $facture->succursale_id)
-                ->where('produit_id', $produit->id)
-                ->lockForUpdate()
-                ->first();
+                    $mouvement = $stock->expedier((int) $ligne->quantite, $options);
 
-            if (! $stock) {
-                throw ValidationException::withMessages([
-                    'stock' => "Aucun stock enregistré pour '{$produit->nom}' dans la succursale.",
-                ]);
-            }
+                    if ($produit->gere_imei && $imeiIds) {
+                        $this->imeiService->verifierImeisApresSortie($imeiIds, $mouvement);
+                        $this->imeiService->marquerImeisLivres($imeiIds, $commande->id);
+                    }
 
-            // Vérifier la réservation
-            if ($stock->quantite_reserve < $ligne->quantite) {
-                throw ValidationException::withMessages([
-                    'stock' => "Réservation insuffisante pour '{$produit->nom}' " .
-                              "(réservé : {$stock->quantite_reserve}, demandé : {$ligne->quantite}).",
-                ]);
-            }
+                    if (! $produitsPartenaires) {
+                        if (! $entite) {
+                            throw ValidationException::withMessages([
+                                'ecriture' => 'Aucune entité comptable pour la succursale de la commande.',
+                            ]);
+                        }
 
-            $imeiIds = $ligne->imeis_utilises ?? [];
-            if (is_string($imeiIds)) {
-                $imeiIds = json_decode($imeiIds, true) ?? [];
-            }
-            $imeiIds = collect((array) $imeiIds)->map(fn ($id) => (int) $id)->filter()->unique()->values()->all();
+                        $montantVente = (float) ($ligne->total ?: (($produit->prix_vente ?? 0) * $ligne->quantite));
 
-            $options = [
-                'demande_parent_id' => $facture->id,
-                'reference_document' => $facture->reference,
-                'raison' => "Livraison DSA — {$facture->reference}",
-                'type_expedition' => $facture->metadata['hors_caisse'] ?? false
-                    ? 'DSA_LIVRAISON_HORS_CAISSE'
-                    : 'DSA_LIVRAISON_CAISSE',
-                'responsable_id' => $auteur->id,
-                'metadata' => [
-                    'source' => 'DSA_LIVRAISON',
-                    'facture_id' => $facture->id,
-                    'ligne_facture_id' => $ligne->id,
-                ],
-            ];
+                        if ($montantVente > 0) {
+                            if ($mouvement && (float) $mouvement->cout_total > 0) {
+                                $cout = (float) $mouvement->cout_total;
+                            } elseif ($mouvement && (float) $mouvement->cout_unitaire > 0) {
+                                $cout = (float) $mouvement->cout_unitaire * $ligne->quantite;
+                            } else {
+                                $cout = (float) ($produit->prix_achat ?? 0) * $ligne->quantite;
+                                Log::warning('[DSA] Coût FIFO absent, repli sur le prix d\'achat', [
+                                    'livraison' => $livraison->reference,
+                                    'produit' => $produit->nom,
+                                ]);
+                            }
 
-            // ── Produit à IMEI : grouper les lots FIFO ─────────────
-            if (! $imeiIds) {
-                $this->executerExpedition($stock, (int) $ligne->quantite, $options);
-                continue;
-            }
+                            $resultat = $this->ecritureService->creerEcritureSimple([
+                                'montant' => $montantVente,
+                                'entite_id' => $entite->id,
+                                'succursale_id' => $succursaleId,
+                                'code' => 'FIT',
+                                'operation_libelle' => 'Livraison DSA '.$livraison->reference,
+                                'libelle' => 'Vente de '.$produit->nom,
+                                'date_ecriture' => now()->format('Y-m-d'),
+                                'reference' => 'LIV-'.$livraison->reference.'-'.$produit->id,
+                                'auto_overrides' => [[
+                                    'id_auto' => null,
+                                    'libelle' => 'Déstockage de '.$produit->nom,
+                                    'use_default' => false,
+                                    'valeur' => $cout,
+                                ]],
+                            ]);
 
-            if (count($imeiIds) !== (int) $ligne->quantite) {
-                throw ValidationException::withMessages([
-                    'stock' => "« {$produit->nom} » : " . count($imeiIds) .
-                              " IMEI pour {$ligne->quantite} unité(s) vendue(s).",
-                ]);
-            }
+                            if (isset($resultat['success']) && $resultat['success'] === false) {
+                                throw ValidationException::withMessages([
+                                    'ecriture' => $resultat['message'] ?? 'Erreur création écriture comptable.',
+                                ]);
+                            }
+                        }
+                    }
+                }
 
-            $imeis = ProduitImei::whereIn('id', $imeiIds)
-                ->where('produit_id', $produit->id)
-                ->where('succursale_id', $facture->succursale_id)
-                ->where('statut', ProduitImei::STATUT_RESERVE)
-                ->where('facture_id', $facture->id)
-                ->lockForUpdate()
-                ->get();
+                // Upload des preuves
+                $chemins = [];
+                foreach ($fichiers as $fichier) {
+                    if (! $fichier instanceof UploadedFile) {
+                        throw ValidationException::withMessages(['fichiers' => 'Fichier invalide.']);
+                    }
 
-            if ($imeis->count() !== count($imeiIds)) {
-                throw ValidationException::withMessages([
-                    'stock' => "« {$produit->nom} » : certains IMEI ne sont plus réservés pour cette facture.",
-                ]);
-            }
+                    $chemin = $fichier->store('livraisons/preuves', 'public');
+                    if (! $chemin) {
+                        throw new \RuntimeException('Impossible de stocker la preuve de livraison.');
+                    }
 
-            foreach ($imeis as $imei) {
-                if (! $imei->lot_stock_id) {
-                    throw ValidationException::withMessages([
-                        'stock' => "L'IMEI {$imei->numero_imei} n'est associé à aucun lot.",
+                    $chemins[] = $chemin;
+                }
+                $cheminsUploades = $chemins;
+
+                // ✅ Utilisation des VRAIS noms de colonnes du modèle Livraison
+                $preuvesExistantes = $livraison->preuve_livraison ?? [];
+                if (! is_array($preuvesExistantes)) {
+                    $preuvesExistantes = [];
+                }
+
+                $livraison->forceFill([
+                    'statut' => 'LIVREE',
+                    'preuve_livraison' => array_merge($preuvesExistantes, $chemins),
+                    'date_livraison_reelle' => now(),
+                    'instructions_livraison' => $notes ?? $livraison->instructions_livraison,
+                ])->save();
+
+                $livraison->ajouterHistorique('LIVREE', 'Livraison clôturée avec preuves');
+
+                return $livraison->fresh();
+            });
+        } catch (\Throwable $e) {
+            foreach ($cheminsUploades as $chemin) {
+                try {
+                    Storage::disk('public')->delete($chemin);
+                } catch (\Throwable $cleanupError) {
+                    Log::warning('[DSA] Impossible de supprimer une preuve après rollback', [
+                        'chemin' => $chemin,
+                        'error' => $cleanupError->getMessage(),
                     ]);
                 }
             }
 
-            $options['lots_fifo'] = $imeis
-                ->groupBy('lot_stock_id')
-                ->map(fn ($groupe, $lotId) => [
-                    'lot_stock_id' => (int) $lotId,
-                    'quantite' => $groupe->count(),
-                ])
-                ->values()
-                ->all();
-            $options['metadata']['imei_ids'] = $imeiIds;
+            Log::error('[DSA] Échec livraison — rollback complet', [
+                'livraison_id' => $livraison->id,
+                'error' => $e->getMessage(),
+            ]);
 
-            $mouvement = $this->executerExpedition($stock, (int) $ligne->quantite, $options);
-
-            // Marquer les IMEI comme vendus (circuit centralisé)
-            $this->imeiService->verifierImeisApresSortie($imeiIds, $mouvement);
-            $this->imeiService->marquerImeisVendus(
-                $imeiIds,
-                $mouvement,
-                $facture->id,
-                (float) $ligne->prix_unitaire_ttc
-            );
-        }
-
-        // Marquer la sortie comme effectuée (idempotence)
-        $facture->update([
-            'metadata' => array_merge($facture->metadata ?? [], [
-                'sortie_effectuee' => true,
-                'sortie_effectuee_at' => now()->toDateTimeString(),
-            ]),
-        ]);
-    }
-
-    /**
-     * Wrapper pour appeler StockSuccursale::expedier() en convertissant
-     * les exceptions "nues" en ValidationException 422.
-     */
-    private function executerExpedition(StockSuccursale $stock, int $quantite, array $options): MouvementStock
-    {
-        try {
-            return $stock->expedier($quantite, $options);
-        } catch (\Exception $e) {
-            if ($e::class === \Exception::class) {
-                throw ValidationException::withMessages(['stock' => $e->getMessage()]);
-            }
             throw $e;
         }
-    }
-    public function exigerAcces(Livraison $livraison, ?Utilisateur $user): void
-    {
-        if (! $user) {
-            throw new \Illuminate\Auth\Access\AuthorizationException('Utilisateur non authentifié.');
-        }
-
-        if ($user->hasRole(['SUPER_ADMIN'])) {
-            return;
-        }
-
-        $autorise = $this->visiblesPour($user)
-            ->whereKey($livraison->id)
-            ->exists();
-
-        if (! $autorise) {
-            throw new \Illuminate\Auth\Access\AuthorizationException(
-                "Vous n'êtes pas autorisé à accéder à cette livraison."
-            );
-        }
-    }
-
-    /**
-     * Écritures comptables — UNIQUEMENT pour les produits NON partenaires.
-     * Reproduit exactement la logique de CommandeService::validerPaiement()
-     * (écritures FIT avec coût FIFO réel).
-     */
-    private function creerEcrituresNonPartenaires(Facture $facture, Utilisateur $auteur): void
-    {
-        // Idempotence
-        if ($facture->metadata['ecritures_creees'] ?? false) {
-            return;
-        }
-
-        $facture->load('lignes.produit');
-
-        $entite = $facture->succursale?->entite;
-        if (! $entite) {
-            // Pas d'entité comptable : on ne peut pas créer d'écriture
-            Log::warning('[LivraisonDsa] Pas d\'entité comptable pour la facture', [
-                'facture_id' => $facture->id,
-            ]);
-            return;
-        }
-
-        $ecrituresCreees = 0;
-
-        foreach ($facture->lignes as $ligne) {
-            $produit = $ligne->produit;
-            if (! $produit) continue;
-
-            // ✅ FILTRE : on ne crée des écritures QUE pour les non-partenaires
-            $estPartenaire = (bool) ($ligne->metadata['est_partenaire'] ?? false);
-            if ($estPartenaire) {
-                continue;
-            }
-
-            $montantProduit = ($produit->prix_vente ?? 0) * $ligne->quantite;
-            if ($montantProduit <= 0) continue;
-
-            // Coût FIFO réel (mouvement de sortie)
-            $mouvementSortie = MouvementStock::where('produit_id', $produit->id)
-                ->where('reference_document', $facture->reference)
-                ->whereIn('type_mouvement', ['SORTIE', 'TRANSFERT'])
-                ->latest('date_mouvement')
-                ->first();
-
-            if ($mouvementSortie && $mouvementSortie->cout_unitaire > 0) {
-                $coutUnitaire = (float) $mouvementSortie->cout_unitaire;
-            } else {
-                $coutUnitaire = (float) ($produit->prix_achat ?? 0);
-            }
-
-            $montantDestockage = $coutUnitaire * $ligne->quantite;
-
-            $result = $this->ecritureService->creerEcritureSimple([
-                'montant' => $montantProduit,
-                'entite_id' => $entite->id,
-                'succursale_id' => $facture->succursale_id,
-                'code' => 'FIT',
-                'operation_libelle' => 'Livraison DSA — facture ' . $facture->reference,
-                'libelle' => 'Vente de ' . $produit->nom,
-                'date_ecriture' => now()->format('Y-m-d'),
-                'reference' => 'LIV-' . $facture->reference . '-' . $produit->id,
-                'auto_overrides' => [
-                    [
-                        'id_auto' => null,
-                        'libelle' => 'Déstockage de ' . $produit->nom,
-                        'use_default' => false,
-                        'valeur' => $montantDestockage,
-                    ],
-                ],
-            ]);
-
-            if (isset($result['success']) && $result['success'] === false) {
-                throw ValidationException::withMessages([
-                    'ecriture' => $result['message'] ?? 'Erreur création écriture comptable.',
-                ]);
-            }
-
-            $ecrituresCreees++;
-        }
-
-        // Marquer les écritures comme créées (idempotence)
-        $facture->update([
-            'metadata' => array_merge($facture->metadata ?? [], [
-                'ecritures_creees' => true,
-                'ecritures_creees_at' => now()->toDateTimeString(),
-                'nb_ecritures' => $ecrituresCreees,
-            ]),
-        ]);
-    }
-
-    public function telechargerPreuve(Livraison $livraison, int $index): array
-    {
-        $preuves = $livraison->preuve_livraison ?? [];
-        $preuve = $preuves['fichiers'][$index] ?? null;
-
-        if (! $preuve) {
-            throw ValidationException::withMessages(['preuve' => 'Preuve introuvable.']);
-        }
-
-        $path = Storage::disk('local')->path($preuve['fichier_ref']);
-        if (! file_exists($path)) {
-            throw ValidationException::withMessages(['preuve' => 'Fichier introuvable sur le disque.']);
-        }
-
-        return [
-            'path' => $path,
-            'mime_type' => $preuve['mime_type'] ?? 'application/octet-stream',
-            'nom_original' => $preuve['nom_original'] ?? ('preuve_livraison_' . $livraison->reference),
-        ];
-    }
-
-    public function enAttentePour(Utilisateur $user)
-    {
-        $query = Livraison::where('statut', 'EN_ATTENTE')
-            ->with(['client:id,nom_complet,code_client,telephone']);
-
-        if ($user->agentDsa && $user->agentDsa->succursale_id) {
-            $query->where('succursale_id', $user->agentDsa->succursale_id);
-        }
-
-        return $query->latest('id');
-    }
-    
-    public function visiblesPour(Utilisateur $user)
-    {
-        $query = Livraison::query();
-
-        // Si le modèle Livraison utilise le trait HasVisibilityScope :
-        if (method_exists(Livraison::class, 'scopeVisiblePour')) {
-            return $query->visiblePour($user);
-        }
-
-        // Fallback si Livraison n'utilise pas HasVisibilityScope
-        if ($user->hasRole(['SUPER_ADMIN'])) {
-            return $query;
-        }
-
-        if ($user->hasRole(['SUPERVISEUR', 'CHEF_AGENCE'])) {
-            return $query->where(function ($q) use ($user) {
-                $q->where('superviseur_id', $user->id);
-                if ($user->succursale_id) {
-                    $q->orWhere('succursale_id', $user->succursale_id);
-                }
-            });
-        }
-
-        if ($user->hasRole(['AGENT_DSA'])) {
-            return $query->where('utilisateur_id', $user->id);
-        }
-
-        return $query->whereRaw('1 = 0');
     }
 }

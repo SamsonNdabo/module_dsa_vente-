@@ -13,13 +13,32 @@ class CommandeOccurrence extends Model
 {
     protected $table = 'commande_occurrences';
 
+    private const UNITES_PAR_DEFAUT = [
+        'jour' => ['JOUR', 'JOURS', 'DAY', 'DAYS', 'QUOTIDIEN'],
+        'semaine' => ['SEMAINE', 'SEMAINES', 'WEEK', 'WEEKS', 'HEBDOMADAIRE'],
+        'mois' => ['MOIS', 'MONTH', 'MONTHS', 'MENSUEL'],
+        'an' => ['AN', 'ANS', 'ANNEE', 'ANNEES', 'YEAR', 'YEARS', 'ANNUEL'],
+    ];
+
     protected $fillable = [
-        'commande_id', 'numero', 'date_prevue', 'statut', 'statut_logistique',
-        'date_paiement', 'date_preparation', 'date_expedition', 'date_livraison',
-        'paiement_id', 'details', 'historique', 'motif_annulation', 'annulee_at',
+        'commande_id',
+        'numero',
+        'date_prevue',
+        'statut',
+        'statut_logistique',
+        'date_paiement',
+        'date_preparation',
+        'date_expedition',
+        'date_livraison',
+        'paiement_id',
+        'details',
+        'historique',
+        'motif_annulation',
+        'annulee_at',
     ];
 
     protected $casts = [
+        'numero' => 'integer',
         'date_prevue' => 'date',
         'date_paiement' => 'datetime',
         'date_preparation' => 'datetime',
@@ -67,7 +86,7 @@ class CommandeOccurrence extends Model
         ?CarbonInterface $fin,
         ?int $max = null,
     ): array {
-        $max ??= (int) config('dsa_commandes.occurrences_max', 366);
+        $max = max(1, $max ?? (int) config('dsa_commandes.occurrences_max', 366));
         $debut = ($debut ? Carbon::instance($debut) : Carbon::today())->startOfDay();
 
         if (! $recurrente) {
@@ -118,11 +137,20 @@ class CommandeOccurrence extends Model
     public static function unite(string $type): string
     {
         $t = strtoupper(trim($type));
+        $configUnites = config('dsa_commandes.unites_recurrence');
+        $unites = is_array($configUnites) && ! empty($configUnites)
+            ? $configUnites
+            : self::UNITES_PAR_DEFAUT;
 
-        foreach (config('dsa_commandes.unites_recurrence', []) as $unite => $mots) {
+        foreach ($unites as $unite => $mots) {
+            if (! is_array($mots)) {
+                continue;
+            }
+
             foreach ($mots as $mot) {
-                if ($t !== '' && str_contains($t, $mot)) {
-                    return $unite;
+                $motNormalise = strtoupper(trim((string) $mot));
+                if ($t !== '' && $motNormalise !== '' && str_contains($t, $motNormalise)) {
+                    return (string) $unite;
                 }
             }
         }
@@ -139,6 +167,9 @@ class CommandeOccurrence extends Model
             'semaine' => $debut->copy()->addWeeks($n),
             'mois' => $debut->copy()->addMonthsNoOverflow($n),   // 31 janvier + 1 mois = 28 février
             'an' => $debut->copy()->addYearsNoOverflow($n),
+            default => throw ValidationException::withMessages([
+                'recurrence_type' => "Unité de récurrence non prise en charge : « {$unite} ».",
+            ]),
         };
     }
 }

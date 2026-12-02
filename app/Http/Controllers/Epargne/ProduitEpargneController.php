@@ -100,13 +100,18 @@ class ProduitEpargneController extends Controller
             'regles_specifiques'   => 'nullable|array',
         ]);
 
-        if ($data['type'] === 'EXTERNE' && empty($data['partenaire_id'])) {
+        $type = $data['type'] ?? $produit->type;
+        $partenaireId = array_key_exists('partenaire_id', $data) 
+            ? $data['partenaire_id'] 
+            : $produit->partenaire_id;
+
+        if ($type === 'EXTERNE' && empty($partenaireId)) {
             throw ValidationException::withMessages([
                 'partenaire_id' => 'Un produit EXTERNE doit être lié à un partenaire.',
             ]);
         }
 
-        if ($data['type'] === 'INTERNE' && !empty($data['partenaire_id'])) {
+        if ($type === 'INTERNE' && !empty($partenaireId)) {
             throw ValidationException::withMessages([
                 'partenaire_id' => 'Un produit INTERNE ne peut pas avoir de partenaire.',
             ]);

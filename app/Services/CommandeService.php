@@ -18,6 +18,7 @@ use App\Services\EcritureService;
 use App\Services\RemiseService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Validation\ValidationException;
 
 class CommandeService
 {
@@ -38,9 +39,6 @@ class CommandeService
     // ================================================================
     // 1. CRÉER UNE COMMANDE EN LIGNE
     // ================================================================
-    // Le client crée sa commande. IL NE SAIT RIEN DES IMEI.
-    // On enregistre juste le BESOIN en IMEI (pour la logistique)
-    // ================================================================
 
     public function creerCommande(Client $client, array $panier, array $data): CommandeClient
     {
@@ -54,8 +52,6 @@ class CommandeService
                 $quantite = (int) $item['quantite'];
                 $prixUnitaire = (float) $item['prix_unitaire'];
 
-                //  Le client ne sait pas ce qu'est un IMEI
-                // On enregistre juste le besoin pour la logistique
                 if ($produit->gere_imei) {
                     $besoinsImei[$produit->id] = ($besoinsImei[$produit->id] ?? 0) + $quantite;
                 }
@@ -81,6 +77,8 @@ class CommandeService
             $modeLivraison = strtoupper($data['mode_livraison'] ?? 'RETRAIT_MAGASIN');
             $fraisLivraison = $this->calculerFraisLivraison($modeLivraison, $sousTotal - $totalRemise);
 
+            $adresseLivraison = $this->formaterAdresse($data['adresse_livraison'] ?? null);
+
             $commande = CommandeClient::create([
                 'client_id' => $client->id,
                 'statut' => 'EN_ATTENTE_PAIEMENT',
@@ -90,11 +88,11 @@ class CommandeService
                 'frais_livraison' => $fraisLivraison,
                 'total' => ($sousTotal - $totalRemise) + $fraisLivraison,
                 'mode_livraison' => $modeLivraison,
-                'adresse_livraison' => $data['adresse_livraison'] ?? null,
+                'adresse_livraison' => $adresseLivraison,
                 'telephone_livraison' => $data['telephone_livraison'] ?? $client->telephone,
+                'point_relais_id' => $data['point_relais_id'] ?? null,
                 'notes' => $data['notes'] ?? null,
                 'metadata' => array_merge($data['metadata'] ?? [], [
-                    //  Besoins IMEI stockés pour la logistique, invisibles pour le client
                     'besoins_imei' => $besoinsImei,
                     'source' => 'ECOMMERCE',
                 ]),
@@ -121,46 +119,67 @@ class CommandeService
     // ================================================================
     // 2. VALIDER LE PAIEMENT
     // ================================================================
-    // On vérifie juste la DISPONIBILITÉ GLOBALE des IMEI.
-    // Le client ne voit rien de tout ça.
+    // Tout est atomique : si une écriture comptable échoue, la commande
+    // n'est PAS validée, le stock n'est PAS réservé, rien n'est persisté.
     // ================================================================
 
     public function validerPaiement(CommandeClient $commande, string $referencePaiement): void
     {
         DB::transaction(function () use ($commande, $referencePaiement) {
-            $commande->load(['lignes.produit', 'client', 'succursaleAssignee.entite', 'livraison']);
+            // 🔒 Verrou sur la commande pour éviter les validations concurrentes
+            $commande = CommandeClient::with(['lignes.produit', 'client', 'succursaleAssignee.entite', 'livraison'])
+                ->lockForUpdate()
+                ->findOrFail($commande->id);
 
-            //  Vérification interne des IMEI, invisible pour le client
+            // Vérification interne des IMEI, invisible pour le client — AVEC verrou
             $besoinsImei = $commande->metadata['besoins_imei'] ?? [];
-            
-            if (!empty($besoinsImei)) {
-                $disponibilite = $this->verifierDisponibiliteImeiGlobale($besoinsImei);
-                
-                if (!$disponibilite['suffisant']) {
+
+            if (! empty($besoinsImei)) {
+                $produitIds = array_keys($besoinsImei);
+
+                // 🔒 Lock sur les IMEI concernés pour éviter la course entre deux commandes
+                $imeisEnStock = ProduitImei::whereIn('produit_id', $produitIds)
+                    ->where('statut', ProduitImei::STATUT_EN_STOCK)
+                    ->lockForUpdate()
+                    ->get()
+                    ->groupBy('produit_id')
+                    ->map->count();
+
+                $manquants = [];
+                foreach ($besoinsImei as $produitId => $quantite) {
+                    $disponibles = (int) ($imeisEnStock[$produitId] ?? 0);
+                    if ($disponibles < $quantite) {
+                        $manquants[$produitId] = [
+                            'besoin' => $quantite,
+                            'disponible' => $disponibles,
+                            'manquant' => $quantite - $disponibles,
+                        ];
+                    }
+                }
+
+                if ($manquants) {
                     throw new \Exception(
-                        "Stock IMEI global insuffisant. " .
-                        "Manquants: " . json_encode($disponibilite['manquants'])
+                        'Stock IMEI global insuffisant. Manquants: '.json_encode($manquants)
                     );
                 }
             }
 
-            //  Paiement validé normalement
+            // Paiement validé (méthode métier du modèle) — dans la transaction globale
             $commande->validerPaiement($referencePaiement);
 
-            //  Historique livraison
             if ($commande->livraison) {
                 $commande->livraison->ajouterHistorique('PAYEE', 'Paiement confirmé.');
             }
 
-            //  Écritures comptables
+            // Écritures comptables — si une seule échoue, TOUT est rollback
             $entite = $commande->succursaleAssignee?->entite;
-            if (!$entite) {
-                throw new \Exception("Aucune entité comptable trouvée pour cette commande.");
+            if (! $entite) {
+                throw new \Exception('Aucune entité comptable trouvée pour cette commande.');
             }
 
             foreach ($commande->lignes as $ligne) {
                 $produit = $ligne->produit;
-                if (!$produit) {
+                if (! $produit) {
                     continue;
                 }
 
@@ -169,7 +188,6 @@ class CommandeService
                     continue;
                 }
 
-                // Récupération du coût FIFO réel
                 $mouvementSortie = MouvementStock::where('produit_id', $produit->id)
                     ->where('reference_document', $commande->reference)
                     ->whereIn('type_mouvement', ['SORTIE', 'TRANSFERT'])
@@ -181,26 +199,17 @@ class CommandeService
                     Log::info('Coût FIFO commande récupéré', [
                         'produit' => $produit->nom,
                         'cout_unitaire' => $coutUnitaire,
-                        'mouvement_id' => $mouvementSortie->mouvement_id
+                        'mouvement_id' => $mouvementSortie->mouvement_id,
                     ]);
                 } else {
                     $coutUnitaire = (float) ($produit->prix_achat ?? 0);
                     Log::warning('Coût FIFO absent commande', [
                         'produit' => $produit->nom,
-                        'prix_achat' => $coutUnitaire
+                        'prix_achat' => $coutUnitaire,
                     ]);
                 }
 
                 $montantDestockage = $coutUnitaire * $ligne->quantite;
-
-                Log::info('Création écriture commande', [
-                    'commande' => $commande->reference,
-                    'produit' => $produit->nom,
-                    'quantite' => $ligne->quantite,
-                    'vente' => $montantProduit,
-                    'cout_unitaire' => $coutUnitaire,
-                    'cout_stock' => $montantDestockage
-                ]);
 
                 $result = $this->ecritureService->creerEcritureSimple([
                     'montant' => $montantProduit,
@@ -208,17 +217,17 @@ class CommandeService
                     'succursale_id' => $commande->succursale_assignee_id,
                     'code' => 'FIT',
                     'operation_libelle' => 'Commande client',
-                    'libelle' => 'Vente de ' . $produit->nom,
+                    'libelle' => 'Vente de '.$produit->nom,
                     'date_ecriture' => now()->format('Y-m-d'),
-                    'reference' => 'CMD-' . ($commande->reference ?? $commande->id) . '-' . $produit->id,
+                    'reference' => 'CMD-'.($commande->reference ?? $commande->id).'-'.$produit->id,
                     'auto_overrides' => [
                         [
                             'id_auto' => null,
-                            'libelle' => 'Déstockage de ' . $produit->nom,
+                            'libelle' => 'Déstockage de '.$produit->nom,
                             'use_default' => false,
-                            'valeur' => $montantDestockage
-                        ]
-                    ]
+                            'valeur' => $montantDestockage,
+                        ],
+                    ],
                 ]);
 
                 if (isset($result['success']) && $result['success'] === false) {
@@ -235,27 +244,26 @@ class CommandeService
     // ================================================================
     // 3. ASSIGNER À UNE SUCCURSALE
     // ================================================================
-    // Le logisticien assigne la commande à une succursale.
-    // On vérifie que la succursale a assez d'IMEI, mais on ne les réserve pas encore.
-    // ================================================================
 
     public function assignerCommande(CommandeClient $commande, int $succursaleId, int $utilisateurId): void
     {
         DB::transaction(function () use ($commande, $succursaleId, $utilisateurId) {
             try {
+                // 🔒 Verrou sur la commande pour éviter les assignations concurrentes
+                $commande = CommandeClient::lockForUpdate()->findOrFail($commande->id);
+
                 $succursale = Succursale::findOrFail($succursaleId);
                 $utilisateur = Utilisateur::findOrFail($utilisateurId);
 
                 $commande->load('lignes.produit');
 
-                // Recalcul des frais de livraison
                 $modeLivraison = $commande->mode_livraison ?? 'DOMICILE';
                 $montant = $commande->sous_total - ($commande->remise ?? 0);
                 $fraisLivraison = $this->calculerFraisLivraison($modeLivraison, $montant, $succursaleId);
 
                 $commande->update([
                     'frais_livraison' => $fraisLivraison,
-                    'total' => $montant + $fraisLivraison
+                    'total' => $montant + $fraisLivraison,
                 ]);
 
                 Log::info('Frais de livraison recalculés lors de l\'assignation', [
@@ -263,26 +271,26 @@ class CommandeService
                     'succursale_id' => $succursaleId,
                     'mode_livraison' => $modeLivraison,
                     'ancien_frais' => $commande->getOriginal('frais_livraison'),
-                    'nouveau_frais' => $fraisLivraison
+                    'nouveau_frais' => $fraisLivraison,
                 ]);
 
-                //  Vérifier que la succursale a assez d'IMEI
+                // Vérifier que la succursale a assez d'IMEI (avec verrou)
                 foreach ($commande->lignes as $ligne) {
-                    if ($ligne->produit->gere_imei) {
+                    if ($ligne->produit?->gere_imei) {
                         $disponibles = ProduitImei::where('produit_id', $ligne->produit_id)
                             ->where('succursale_id', $succursaleId)
                             ->where('statut', ProduitImei::STATUT_EN_STOCK)
+                            ->lockForUpdate()
                             ->count();
 
                         if ($disponibles < $ligne->quantite) {
                             throw new \Exception(
-                                "Stock IMEI insuffisant dans la succursale {$succursale->nom} " .
-                                "pour {$ligne->produit->nom}. " .
+                                "Stock IMEI insuffisant dans la succursale {$succursale->nom} ".
+                                "pour {$ligne->produit->nom}. ".
                                 "Disponibles: {$disponibles}, Besoin: {$ligne->quantite}"
                             );
                         }
 
-                        //  On stocke juste le besoin en IMEI pour cette succursale
                         $ligne->metadata = array_merge($ligne->metadata ?? [], [
                             'quantite_imei_besoin' => $ligne->quantite,
                             'succursale_assigne' => $succursaleId,
@@ -292,29 +300,27 @@ class CommandeService
                     }
                 }
 
-                // Assignation de la succursale (inchangé)
                 $commande->assignerSuccursale($succursale, $utilisateur);
 
-                //  Réservation du stock via la méthode métier
+                // Réservation du stock (avec verrou) — un échec rollback tout
                 foreach ($commande->lignes as $ligne) {
                     $stock = StockSuccursale::where('succursale_id', $succursaleId)
                         ->where('produit_id', $ligne->produit_id)
                         ->lockForUpdate()
                         ->first();
 
-                    if (!$stock) {
+                    if (! $stock) {
                         throw new \Exception("Stock introuvable pour produit ID: {$ligne->produit_id}");
                     }
 
                     $stock->reserver($ligne->quantite);
                 }
-
             } catch (\Throwable $e) {
                 Log::error('ERREUR ASSIGNATION COMMANDE', [
                     'commande_id' => $commande->id,
                     'succursale_id' => $succursaleId,
                     'utilisateur_id' => $utilisateurId,
-                    'message' => $e->getMessage()
+                    'message' => $e->getMessage(),
                 ]);
                 throw $e;
             }
@@ -324,29 +330,25 @@ class CommandeService
     // ================================================================
     // 4. RÉCUPÉRER LES IMEI DISPONIBLES POUR LA PRÉPARATION
     // ================================================================
-    // Le logisticien voit la liste des IMEI disponibles dans sa succursale
-    // pour qu'il puisse choisir ceux qu'il va expédier
-    // ================================================================
 
     public function getImeisDisponiblesPourCommande(CommandeClient $commande, int $ligneId): array
     {
         $ligne = $commande->lignes()->with('produit')->findOrFail($ligneId);
 
-        if (!$ligne->produit->gere_imei) {
+        if (! $ligne->produit?->gere_imei) {
             return ['imeis' => [], 'message' => 'Ce produit ne gère pas les IMEI'];
         }
 
         $succursaleId = $commande->succursale_assignee_id;
-        if (!$succursaleId) {
+        if (! $succursaleId) {
             return ['imeis' => [], 'message' => 'La commande n\'est pas encore assignée à une succursale'];
         }
 
-        //  Récupérer tous les IMEI EN_STOCK dans cette succursale
         $imeis = ProduitImei::where('produit_id', $ligne->produit_id)
             ->where('succursale_id', $succursaleId)
             ->where('statut', ProduitImei::STATUT_EN_STOCK)
             ->with('lotStock')
-            ->orderBy('lot_stock_id')  // FIFO
+            ->orderBy('lot_stock_id')
             ->orderBy('created_at')
             ->get();
 
@@ -370,27 +372,23 @@ class CommandeService
     // ================================================================
     // 5. DÉMARRER LA PRÉPARATION - SÉLECTION MANUELLE DES IMEI
     // ================================================================
-    // Le logisticien sélectionne MANUELLEMENT les IMEI qu'il va expédier
-    // ================================================================
 
     public function demarrerPreparation(CommandeClient $commande, array $imeiSelections = []): void
     {
         DB::transaction(function () use ($commande, $imeiSelections) {
-            $commande->load(['lignes.produit']);
+            $commande = CommandeClient::with(['lignes.produit'])->lockForUpdate()->findOrFail($commande->id);
 
             foreach ($commande->lignes as $ligne) {
-                if ($ligne->produit->gere_imei) {
-                    //  Récupérer les IMEI sélectionnés pour cette ligne
+                if ($ligne->produit?->gere_imei) {
                     $imeiIds = $imeiSelections[$ligne->id] ?? [];
 
                     if (empty($imeiIds) || count($imeiIds) !== $ligne->quantite) {
                         throw new \Exception(
-                            "Vous devez sélectionner exactement {$ligne->quantite} IMEI " .
+                            "Vous devez sélectionner exactement {$ligne->quantite} IMEI ".
                             "pour {$ligne->produit->nom} (ligne #{$ligne->id})"
                         );
                     }
 
-                    //  Vérifier que les IMEI existent, sont EN_STOCK, et dans la bonne succursale
                     $imeis = ProduitImei::whereIn('id', $imeiIds)
                         ->where('produit_id', $ligne->produit_id)
                         ->where('succursale_id', $commande->succursale_assignee_id)
@@ -400,21 +398,14 @@ class CommandeService
 
                     if ($imeis->count() !== $ligne->quantite) {
                         throw new \Exception(
-                            "Certains IMEI sélectionnés pour {$ligne->produit->nom} " .
-                            "ne sont plus disponibles ou ne sont pas dans la bonne succursale."
+                            "Certains IMEI sélectionnés pour {$ligne->produit->nom} ".
+                            'ne sont plus disponibles ou ne sont pas dans la bonne succursale.'
                         );
                     }
 
-                    //  Réserver individuellement les IMEI sélectionnés
-                    foreach ($imeis as $imei) {
-                        $imei->statut = ProduitImei::STATUT_RESERVE;
-                        $imei->commande_id = $commande->id;
-                        $imei->save();
-                    }
-
-                    //  Marquer en préparation
                     foreach ($imeis as $imei) {
                         $imei->statut = ProduitImei::STATUT_EN_PREPARATION;
+                        $imei->commande_id = $commande->id;
                         $imei->save();
                     }
 
@@ -438,6 +429,7 @@ class CommandeService
     public function marquerPrete(CommandeClient $commande): void
     {
         DB::transaction(function () use ($commande) {
+            $commande = CommandeClient::lockForUpdate()->findOrFail($commande->id);
             $commande->marquerPrete();
         });
     }
@@ -449,7 +441,10 @@ class CommandeService
     public function expedierCommande(CommandeClient $commande): void
     {
         DB::transaction(function () use ($commande) {
-            $commande->load(['lignes.produit', 'succursaleAssignee']);
+            $commande = CommandeClient::with(['lignes.produit', 'succursaleAssignee'])
+                ->lockForUpdate()
+                ->findOrFail($commande->id);
+
             $succursaleId = $commande->succursale_assignee_id;
 
             foreach ($commande->lignes as $ligne) {
@@ -458,27 +453,27 @@ class CommandeService
                     ->lockForUpdate()
                     ->first();
 
-                if (!$stock) {
+                if (! $stock) {
                     throw new \Exception("Stock introuvable pour {$ligne->produit->nom}");
                 }
 
-                if ($ligne->produit->gere_imei) {
+                if ($ligne->produit?->gere_imei) {
                     $imeiIds = $ligne->metadata['imeis_en_preparation'] ?? [];
 
                     $imeis = ProduitImei::whereIn('id', $imeiIds)
                         ->where('statut', ProduitImei::STATUT_EN_PREPARATION)
                         ->where('commande_id', $commande->id)
+                        ->lockForUpdate()
                         ->get();
 
                     if ($imeis->count() !== $ligne->quantite) {
                         throw new \Exception("IMEI en préparation invalides pour {$ligne->produit->nom}");
                     }
 
-                    // 1. Sortie FIFO (inchangée)
                     $mouvementSortie = $stock->expedier($ligne->quantite, [
                         'demande_parent_id' => $commande->id,
                         'reference_document' => $commande->reference,
-                        'raison' => 'Expédition commande ' . $commande->reference,
+                        'raison' => 'Expédition commande '.$commande->reference,
                         'type_expedition' => 'COMMANDE_EN_LIGNE',
                         'responsable_id' => auth()->id(),
                         'metadata' => [
@@ -488,15 +483,8 @@ class CommandeService
                         ],
                     ]);
 
-                    // 2. Vérification IMEI ↔ lots consommés
                     $this->imeiService->verifierImeisApresSortie($imeiIds, $mouvementSortie);
-
-                    // 3. Marquer IMEI comme EXPEDIES
-                    $this->imeiService->marquerImeisExpedies(
-                        $imeiIds,
-                        $mouvementSortie,
-                        $commande->id
-                    );
+                    $this->imeiService->marquerImeisExpedies($imeiIds, $mouvementSortie, $commande->id);
 
                     $ligne->metadata = array_merge($ligne->metadata ?? [], [
                         'imeis_expedies' => $imeiIds,
@@ -504,13 +492,11 @@ class CommandeService
                         'date_expedition' => now()->toDateTimeString(),
                     ]);
                     $ligne->save();
-
                 } else {
-                    // Produit normal
                     $stock->expedier($ligne->quantite, [
                         'demande_parent_id' => $commande->id,
                         'reference_document' => $commande->reference,
-                        'raison' => 'Expédition commande ' . $commande->reference,
+                        'raison' => 'Expédition commande '.$commande->reference,
                         'responsable_id' => auth()->id(),
                     ]);
                 }
@@ -527,15 +513,14 @@ class CommandeService
     public function marquerLivree(CommandeClient $commande): void
     {
         DB::transaction(function () use ($commande) {
-            $commande->load(['lignes.produit']);
+            $commande = CommandeClient::with(['lignes.produit'])->lockForUpdate()->findOrFail($commande->id);
 
             foreach ($commande->lignes as $ligne) {
-                if ($ligne->produit->gere_imei) {
+                if ($ligne->produit?->gere_imei) {
                     $imeiIds = $ligne->metadata['imeis_expedies'] ?? [];
-                    
-                    //  Marquer les IMEI comme livrés (VENDU)
+
                     $this->imeiService->marquerImeisLivres($imeiIds, $commande->id);
-                    
+
                     $ligne->metadata = array_merge($ligne->metadata ?? [], [
                         'imeis_livres' => $imeiIds,
                         'date_livraison' => now()->toDateTimeString(),
@@ -555,34 +540,35 @@ class CommandeService
     public function annulerCommande(CommandeClient $commande, ?string $motif = null): void
     {
         DB::transaction(function () use ($commande, $motif) {
-            $commande->load(['lignes.produit']);
+            $commande = CommandeClient::with(['lignes.produit'])->lockForUpdate()->findOrFail($commande->id);
 
             foreach ($commande->lignes as $ligne) {
-                if ($ligne->produit->gere_imei) {
-                    // Récupérer tous les IMEI de la commande
+                if ($ligne->produit?->gere_imei) {
                     $imeis = ProduitImei::where('commande_id', $commande->id)
+                        ->where('produit_id', $ligne->produit_id)
                         ->whereIn('statut', [
                             ProduitImei::STATUT_RESERVE,
                             ProduitImei::STATUT_EN_PREPARATION,
                             ProduitImei::STATUT_EXPEDIE,
                         ])
+                        ->lockForUpdate()
                         ->get();
 
                     foreach ($imeis as $imei) {
                         if (in_array($imei->statut, [ProduitImei::STATUT_RESERVE, ProduitImei::STATUT_EN_PREPARATION])) {
-                            //  Remettre en stock
                             $imei->statut = ProduitImei::STATUT_EN_STOCK;
                             $imei->commande_id = null;
                         } else {
-                            // Expédié mais annulé avant livraison → Annulé
                             $imei->statut = ProduitImei::STATUT_ANNULE;
                         }
                         $imei->save();
                     }
+                }
 
-                    // Libérer la réservation quantitative
+                if ($commande->succursale_assignee_id) {
                     $stock = StockSuccursale::where('succursale_id', $commande->succursale_assignee_id)
                         ->where('produit_id', $ligne->produit_id)
+                        ->lockForUpdate()
                         ->first();
 
                     if ($stock && $stock->quantite_reserve >= $ligne->quantite) {
@@ -613,7 +599,7 @@ class CommandeService
             'total_commandes' => $commandes->count(),
             'commandes_en_cours' => $commandes->whereIn('statut', [
                 'PAYEE', 'EN_ATTENTE_LOGISTIQUE', 'ASSIGNEE',
-                'EN_PREPARATION', 'PRETE', 'EN_LIVRAISON'
+                'EN_PREPARATION', 'PRETE', 'EN_LIVRAISON',
             ])->count(),
             'commandes_livrees' => $commandes->where('statut', 'LIVREE')->count(),
             'commandes_annulees' => $commandes->where('statut', 'ANNULEE')->count(),
@@ -658,10 +644,7 @@ class CommandeService
     // MÉTHODES PRIVÉES
     // ================================================================
 
-    /**
-     * Calculer les frais de livraison - OPTIMISÉ PAR SUCCURSALE
-     */
-    private function calculerFraisLivraison(string $modeLivraison, float $montant, ?int $succursaleId = null): float
+    public function calculerFraisLivraison(string $modeLivraison, float $montant, ?int $succursaleId = null): float
     {
         if ($modeLivraison === 'RETRAIT_MAGASIN') {
             return 0;
@@ -684,9 +667,6 @@ class CommandeService
         return 0;
     }
 
-    /**
-     * Calculer le montant des frais selon le type
-     */
     private function calculerMontantFrais(FraisLivraison $frais, float $montant): float
     {
         if ($frais->type_calcul === 'FIXE') {
@@ -700,10 +680,6 @@ class CommandeService
         return 0;
     }
 
-    /**
-     * Vérifier la disponibilité GLOBALE des IMEI (toutes succursales)
-     * Utilisé en interne, jamais exposé au client
-     */
     private function verifierDisponibiliteImeiGlobale(array $besoins): array
     {
         $result = [
@@ -732,23 +708,29 @@ class CommandeService
         return $result;
     }
 
-    /**
-     * Créer la livraison associée
-     */
     private function creerLivraison(CommandeClient $commande, Client $client, array $data): void
     {
         $adresse = $commande->adresse_livraison;
 
         if (empty($adresse)) {
-            $adresse = ['adresse' => $client->adresse ?? 'Non spécifiée'];
+            $adresse = json_encode(
+                ['adresse' => $client->adresse ?? 'Non spécifiée'],
+                JSON_UNESCAPED_UNICODE
+            );
+        } elseif (is_array($adresse)) {
+            $adresse = json_encode($adresse, JSON_UNESCAPED_UNICODE);
         }
 
+        $nomDestinataire = $client->nom
+            ?? $client->nom_complet
+            ?? 'Client';
+
         $livraison = $commande->livraison()->create([
-            'reference' => 'LIV' . now()->format('YmdHis') . rand(100, 999),
+            'reference' => 'LIV'.now()->format('YmdHis').rand(100, 999),
             'client_id' => $client->id,
             'statut' => 'EN_ATTENTE',
             'adresse_livraison' => $adresse,
-            'nom_destinataire' => $client->nom,
+            'nom_destinataire' => $nomDestinataire,
             'telephone_destinataire' => $commande->telephone_livraison ?? $client->telephone,
             'mode_livraison' => $commande->mode_livraison,
             'point_relais_id' => $commande->point_relais_id,
@@ -758,13 +740,28 @@ class CommandeService
         $livraison->ajouterHistorique('EN_ATTENTE_PAIEMENT', 'Commande créée et en attente du paiement');
     }
 
-    /**
-     * Mettre à jour les statistiques du client
-     */
-    private function updateClientStats(Client $client, float $montant): void
+    private function formaterAdresse(mixed $adresse): ?string
     {
-        $client->increment('nombre_achats');
-        $client->increment('total_achats', $montant);
-        $client->update(['date_dernier_achat' => now()]);
+        if (is_null($adresse)) {
+            return null;
+        }
+
+        if (is_array($adresse)) {
+            return json_encode($adresse, JSON_UNESCAPED_UNICODE);
+        }
+
+        return (string) $adresse;
+    }
+
+    public function updateClientStats(Client $client, float $montant): void
+    {
+        if (method_exists($client, 'increment')) {
+            if ($client->isFillable('total_commandes') || array_key_exists('total_commandes', $client->getAttributes())) {
+                $client->increment('total_commandes');
+            }
+            if ($client->isFillable('total_depenses') || array_key_exists('total_depenses', $client->getAttributes())) {
+                $client->increment('total_depenses', $montant);
+            }
+        }
     }
 }

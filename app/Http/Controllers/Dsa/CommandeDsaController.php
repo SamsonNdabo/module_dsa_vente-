@@ -5,6 +5,9 @@ namespace App\Http\Controllers\Dsa;
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\Dsa\Concerns\ExigePermission;
 use App\Models\Livraison;
+use App\Models\Client;
+use App\Models\Produit;
+use App\Models\CommandeOccurrence;
 use App\Services\CommandeDsaService;
 use App\Services\LivraisonDsaService;
 use Illuminate\Http\Request;
@@ -148,13 +151,14 @@ class CommandeDsaController extends Controller
     public function show(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.commandes.view');
-
+    
         $commande = $this->service->commandeVisible($request->user(), $id);
-
+    
         return $commande->load([
             'client:id,nom_complet,code_client,telephone',
             'succursaleAssignee:id,nom',
-            'lignes.produit:id,nom,code_barre,gere_imei',
+            'lignes.produit:id,nom,code_barre,gere_imei,devise_id',
+            'lignes.produit.devise:id,code,symbole',   // ← devise du produit
             'occurrences.livraison',
             'paiements',
         ]);

@@ -3,10 +3,11 @@
 
 namespace App\Models;
 
+use App\Traits\Auditable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Database\Eloquent\SoftDeletes;
-use App\Traits\Auditable;
 
 class CommandeClient extends Model
 {
@@ -17,7 +18,7 @@ class CommandeClient extends Model
     // =============================================
     // CONSTANTES
     // =============================================
-    
+
     const STATUTS = [
         'EN_ATTENTE_PAIEMENT' => 'En attente de paiement',
         'PAYEE' => 'Payée',
@@ -27,7 +28,7 @@ class CommandeClient extends Model
         'PRETE' => 'Prête',
         'EN_LIVRAISON' => 'En livraison',
         'LIVREE' => 'Livrée',
-        'ANNULEE' => 'Annulée'
+        'ANNULEE' => 'Annulée',
     ];
 
     const STATUTS_LOGISTIQUE = [
@@ -36,19 +37,19 @@ class CommandeClient extends Model
         'PREPARATION' => 'En préparation',
         'PRETE' => 'Prête',
         'EXPEDIEE' => 'Expédiée',
-        'LIVREE' => 'Livrée'
+        'LIVREE' => 'Livrée',
     ];
 
     const MODES_LIVRAISON = [
         'DOMICILE' => 'Livraison à domicile',
         'POINT_RELAIS' => 'Point relais',
-        'RETRAIT_MAGASIN' => 'Retrait en magasin'
+        'RETRAIT_MAGASIN' => 'Retrait en magasin',
     ];
 
     // =============================================
     // FILLABLE
     // =============================================
-    
+
     protected $fillable = [
         'reference',
         'client_id',
@@ -84,7 +85,7 @@ class CommandeClient extends Model
     // =============================================
     // CASTS
     // =============================================
-    
+
     protected $casts = [
         'sous_total' => 'decimal:2',
         'remise' => 'decimal:2',
@@ -99,29 +100,29 @@ class CommandeClient extends Model
         'date_assignation' => 'datetime',
         'metadata' => 'array',
         'date_livraison_souhaitee' => 'date',
-        'est_recurrente'           => 'boolean',
-        'recurrence_intervalle'    => 'integer',
-        'recurrence_date_fin'      => 'date',
-        'recurrence_nb_occurrences'=> 'integer',
+        'est_recurrente' => 'boolean',
+        'recurrence_intervalle' => 'integer',
+        'recurrence_date_fin' => 'date',
+        'recurrence_nb_occurrences' => 'integer',
     ];
 
     // =============================================
     // APPENDS
     // =============================================
-    
+
     protected $appends = [
         'statut_label',
         'statut_logistique_label',
         'mode_livraison_label',
         'est_payee',
         'peut_annuler',
-        'peut_assigner'
+        'peut_assigner',
     ];
 
     // =============================================
     // BOOT
     // =============================================
-    
+
     protected static function boot()
     {
         parent::boot();
@@ -145,16 +146,51 @@ class CommandeClient extends Model
     // =============================================
     // MÉTHODES STATIQUES
     // =============================================
-    
+
     public static function genererReference(): string
     {
         return 'CMD' . now()->format('Ymd') . strtoupper(substr(uniqid(), -6));
     }
 
     // =============================================
+    // MUTATORS
+    // =============================================
+
+    public function setAdresseLivraisonAttribute(mixed $value): void
+    {
+        if (is_null($value)) {
+            $this->attributes['adresse_livraison'] = null;
+
+            return;
+        }
+
+        $this->attributes['adresse_livraison'] = is_array($value)
+            ? json_encode($value, JSON_UNESCAPED_UNICODE)
+            : (string) $value;
+    }
+
+    public function setAdresseFacturationAttribute(mixed $value): void
+    {
+        if (is_null($value)) {
+            $this->attributes['adresse_facturation'] = null;
+
+            return;
+        }
+
+        $this->attributes['adresse_facturation'] = is_array($value)
+            ? json_encode($value, JSON_UNESCAPED_UNICODE)
+            : (string) $value;
+    }
+
+    // =============================================
     // RELATIONS
     // =============================================
-    
+
+    public function occurrences(): HasMany
+    {
+        return $this->hasMany(CommandeOccurrence::class, 'commande_id')->orderBy('numero');
+    }
+
     public function client()
     {
         return $this->belongsTo(Client::class);
@@ -184,15 +220,11 @@ class CommandeClient extends Model
     {
         return $this->hasMany(Paiement::class, 'commande_id');
     }
-        public function occurrences()
-    {
-        return $this->hasMany(self::class, 'commande_parent_id'); // adaptez la clé étrangère si besoin
-    }
 
     // =============================================
     // ACCESSORS
     // =============================================
-    
+
     public function getStatutLabelAttribute(): string
     {
         return self::STATUTS[$this->statut] ?? $this->statut ?? 'Non défini';
@@ -220,7 +252,7 @@ class CommandeClient extends Model
 
     public function getPeutAssignerAttribute(): bool
     {
-        return $this->statut === 'PAYEE' 
+        return $this->statut === 'PAYEE'
             && $this->statut_logistique === 'EN_ATTENTE';
     }
 
@@ -237,7 +269,7 @@ class CommandeClient extends Model
         $this->date_paiement = now();
         $this->metadata = array_merge($this->metadata ?? [], [
             'reference_paiement' => $referencePaiement,
-            'date_paiement' => now()->toDateTimeString()
+            'date_paiement' => now()->toDateTimeString(),
         ]);
         $this->save();
 
@@ -247,17 +279,17 @@ class CommandeClient extends Model
 
         $this->logAudit('COMMANDE_PAYEE', null, [
             'reference' => $this->reference,
-            'montant' => $this->total
+            'montant' => $this->total,
         ]);
     }
 
     /**
      * Assigner la commande à une succursale
-     * ✅ Vérifie le stock disponible en tenant compte des réservations
+     * Vérifie le stock disponible en tenant compte des réservations
      */
     public function assignerSuccursale(Succursale $succursale, Utilisateur $utilisateur): void
     {
-        if (!$this->peutAssigner) {
+        if (! $this->peutAssigner) {
             throw new \Exception("Cette commande ne peut pas être assignée. Statut: {$this->statut}");
         }
 
@@ -267,7 +299,7 @@ class CommandeClient extends Model
                 ->where('produit_id', $ligne->produit_id)
                 ->first();
 
-            if (!$stock || $stock->stockDisponible() < $ligne->quantite) {
+            if (! $stock || $stock->stockDisponible() < $ligne->quantite) {
                 $disponible = $stock ? $stock->stockDisponible() : 0;
                 throw new \Exception(
                     "Stock insuffisant dans {$succursale->nom} pour {$ligne->produit->nom}. "
@@ -293,13 +325,13 @@ class CommandeClient extends Model
         if ($this->livraison) {
             $this->livraison->update([
                 'succursale_id' => $succursale->id,
-                'statut' => 'PRISE_EN_CHARGE'
+                'statut' => 'PRISE_EN_CHARGE',
             ]);
         }
 
         $this->logAudit('COMMANDE_ASSIGNEE', null, [
             'succursale_id' => $succursale->id,
-            'assignee_par' => $utilisateur->id
+            'assignee_par' => $utilisateur->id,
         ]);
     }
 
@@ -308,7 +340,7 @@ class CommandeClient extends Model
      */
     public function demarrerPreparation(): void
     {
-        if (!in_array($this->statut, ['ASSIGNEE', 'EN_ATTENTE_LOGISTIQUE'])) {
+        if (! in_array($this->statut, ['ASSIGNEE', 'EN_ATTENTE_LOGISTIQUE'])) {
             throw new \Exception("Seules les commandes assignées peuvent être préparées. Statut: {$this->statut}");
         }
 
@@ -352,7 +384,7 @@ class CommandeClient extends Model
      */
     public function expedier(): void
     {
-        if (!in_array($this->statut, ['PRETE', 'EN_PREPARATION'])) {
+        if (! in_array($this->statut, ['PRETE', 'EN_PREPARATION'])) {
             throw new \Exception("Seules les commandes prêtes peuvent être expédiées");
         }
 
@@ -386,7 +418,7 @@ class CommandeClient extends Model
             $this->livraison->ajouterHistorique('LIVREE', 'Commande livrée avec succès');
             $this->livraison->update([
                 'statut' => 'LIVREE',
-                'date_livraison_reelle' => now()
+                'date_livraison_reelle' => now(),
             ]);
         }
 
@@ -395,11 +427,11 @@ class CommandeClient extends Model
 
     /**
      * Annuler la commande (mise à jour du statut uniquement)
-     * ⚠️ La gestion du stock (libération des réservations) est effectuée dans CommandeService
+     * La gestion du stock (libération des réservations) est effectuée dans CommandeService
      */
     public function annuler(string $motif): void
     {
-        if (!$this->peutAnnuler) {
+        if (! $this->peutAnnuler) {
             throw new \Exception("Cette commande ne peut pas être annulée. Statut: {$this->statut}");
         }
 
@@ -407,7 +439,7 @@ class CommandeClient extends Model
         $this->statut_logistique = 'EN_ATTENTE';
         $this->metadata = array_merge($this->metadata ?? [], [
             'motif_annulation' => $motif,
-            'date_annulation' => now()->toDateTimeString()
+            'date_annulation' => now()->toDateTimeString(),
         ]);
         $this->save();
 
@@ -417,7 +449,7 @@ class CommandeClient extends Model
 
         $this->logAudit('COMMANDE_ANNULEE', null, [
             'reference' => $this->reference,
-            'motif' => $motif
+            'motif' => $motif,
         ]);
     }
 
@@ -426,14 +458,14 @@ class CommandeClient extends Model
      */
     public function peutEtreTraiteePar(Succursale $succursale): bool
     {
-        return $this->statut_logistique === 'ASSIGNEE' 
+        return $this->statut_logistique === 'ASSIGNEE'
             && $this->succursale_assignee_id === $succursale->id;
     }
 
     // =============================================
     // SCOPES
     // =============================================
-    
+
     public function scopeParClient($query, $clientId)
     {
         return $query->where('client_id', $clientId);

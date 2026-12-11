@@ -3,8 +3,7 @@
 namespace App\Http\Controllers\Epargne;
 
 use App\Http\Controllers\Controller;
-use App\Models\ParametreEpargne;
-use App\Models\ProduitEpargne;
+use App\Models\Epargne\{ProduitEpargne,ParametreEpargne};
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
 

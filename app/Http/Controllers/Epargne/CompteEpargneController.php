@@ -3,8 +3,8 @@
 namespace App\Http\Controllers\Epargne;
 
 use App\Http\Controllers\Controller;
-use App\Models\CompteEpargne;
-use App\Services\EpargneService;
+use App\Models\Epargne\CompteEpargne;
+use App\Services\Epargne\EpargneService;
 use Illuminate\Http\Request;
 
 class CompteEpargneController extends Controller

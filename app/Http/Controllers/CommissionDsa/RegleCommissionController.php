@@ -3,7 +3,8 @@
 namespace App\Http\Controllers\CommissionDsa;
 
 use App\Http\Controllers\Controller;
-use App\Models\{RegleCommission, Partenaire, ProduitEpargne};
+use App\Models\{CommissionDsa\RegleCommission, Partenaire};
+use App\Models\ProduitEpargne;
 use Illuminate\Http\Request;
 use Illuminate\Validation\ValidationException;
 

@@ -8,6 +8,7 @@ use App\Models\{
     ParametreEpargne, Transaction_Globale,
     Client,RemunerationDsa,RegleCommission,
 };
+use App\Services\Numero\NumeroService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 

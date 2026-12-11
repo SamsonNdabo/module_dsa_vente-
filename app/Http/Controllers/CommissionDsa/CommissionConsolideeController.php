@@ -2,9 +2,10 @@
 
 namespace App\Http\Controllers\CommissionDsa;
 
-use App\Models\{
-    CommissionPartenaire, CommissionStarehe, RemunerationDsa
+use App\Models\CommissionDsa\{
+    CommissionPartenaire, CommissionStarehe
 };
+use App\Models\AgentDsa\RemunerationDsa;
 use App\Http\Controllers\Controller;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;

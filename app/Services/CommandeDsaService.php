@@ -1622,4 +1622,77 @@ class CommandeDsaService
             throw $e;
         }
     }
+    
+    /**
+     * Clôture une occurrence DSA (transition → LIVREE) et resynchronise la commande.
+     * Idempotent : si l'occurrence est déjà LIVREE, rien n'est fait.
+     *
+     * ⚠️ Appelée depuis LivraisonDsaService::livrer() DANS la transaction existante.
+     */
+    public function clôturerOccurrence(CommandeOccurrence $occurrence, Utilisateur $auteur): CommandeOccurrence
+    {
+        return DB::transaction(function () use ($occurrence, $auteur) {
+            $occurrence = CommandeOccurrence::lockForUpdate()->findOrFail($occurrence->id);
+    
+            if ($occurrence->statut === 'LIVREE') {
+                return $occurrence;
+            }
+    
+            // ⚠️ Garde : mode avec expédition → PRETE interdit, il faut EN_LIVRAISON
+            if ($occurrence->statut === 'PRETE') {
+                $commande = $occurrence->commande()->first();
+                $mode = strtoupper($commande->mode_livraison ?? '');
+    
+                if (in_array($mode, self::MODES_AVEC_EXPEDITION, true)) {
+                    throw ValidationException::withMessages([
+                        'statut' => "Occurrence n°{$occurrence->numero} : expédier la commande avant de la livrer (mode {$mode}).",
+                    ]);
+                }
+            }
+    
+            // Seules PRETE (retrait) et EN_LIVRAISON (expédiée) peuvent aller en LIVREE
+            if (! in_array($occurrence->statut, ['PRETE', 'EN_LIVRAISON'], true)) {
+                throw ValidationException::withMessages([
+                    'statut' => "Occurrence n°{$occurrence->numero} : livraison impossible (statut {$occurrence->statut}).",
+                ]);
+            }
+    
+            return $this->transitionner($occurrence, 'LIVREE', null, $auteur, [
+                'date_livraison' => now(),
+            ]);
+        });
+    }
+    
+    /**
+     * Fallback : commande DSA sans occurrence (héritage / cas e-commerce).
+     * Marque la commande LIVREE directement, sans toucher à un éventuel statut logistique
+     * déjà terminal. Idempotent.
+     *
+     * ⚠️ Appelée depuis LivraisonDsaService::livrer() DANS la transaction existante.
+     */
+    public function cloturerCommandeSansOccurrence(CommandeClient $commande): CommandeClient
+    {
+        return DB::transaction(function () use ($commande) {
+            $commande = CommandeClient::lockForUpdate()->findOrFail($commande->id);
+    
+            if (in_array($commande->statut, ['LIVREE', 'ANNULEE'], true)) {
+                return $commande; // idempotent
+            }
+    
+            // Sécurité : on ne "livre" que ce qui a été payé au moins une fois.
+            if (! $commande->date_paiement) {
+                throw ValidationException::withMessages([
+                    'commande' => "Commande {$commande->reference} : paiement non confirmé, livraison impossible.",
+                ]);
+            }
+    
+            $commande->forceFill([
+                'statut' => 'LIVREE',
+                'statut_logistique' => 'LIVREE',
+                'date_livraison' => $commande->date_livraison ?? now(),
+            ])->save();
+    
+            return $commande->fresh();
+        });
+    }
 }

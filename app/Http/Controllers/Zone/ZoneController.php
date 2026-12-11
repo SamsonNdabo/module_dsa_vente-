@@ -17,12 +17,15 @@ class ZoneController extends Controller
     public function index(Request $request)
     {
         $query = Zone::visiblePour($request->user())
-            ->with(['superviseur:id,nom_complet,email', 'succursale:id,nom'])
+            ->with([
+                'superviseur:id,nom_complet,email',
+                'succursale:id,nom',        // ✅ ajout
+            ])
             ->withCount('agentsDsa')
             ->when($request->filled('q'), fn ($q) => $q->recherche($request->string('q')))
             ->when($request->filled('actif'), fn ($q) => $q->where('actif', $request->boolean('actif')))
             ->orderBy('nom');
-
+    
         return response()->json([
             'success' => true,
             'data' => $query->paginate(min($request->integer('per_page', 15), 100)),
@@ -41,7 +44,6 @@ class ZoneController extends Controller
         $zone = Zone::visiblePour($request->user())
             ->with([
                 'superviseur:id,nom_complet,email',
-                'succursale:id,nom',
                 'agentsDsa:id,code,utilisateur_id,zone_id,statut',
                 'agentsDsa.utilisateur:id,nom_complet,email,telephone',
             ])
@@ -76,9 +78,8 @@ class ZoneController extends Controller
             'success' => true,
             'data' => Zone::visiblePour($request->user())
                 ->actives()
-                ->with('succursale:id,nom')
                 ->orderBy('nom')
-                ->get(['id', 'code', 'nom', 'region', 'ville', 'succursale_id']),
+                ->get(['id', 'code', 'nom', 'region', 'ville']),
         ]);
     }
 

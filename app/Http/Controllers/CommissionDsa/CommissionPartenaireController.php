@@ -3,8 +3,8 @@
 namespace App\Http\Controllers\CommissionDsa;
 
 use App\Http\Controllers\Controller;
-use App\Models\CommissionPartenaire;
-use App\Services\CommissionPartenaireService;
+use App\Models\CommissionDsa\CommissionPartenaire;
+use App\Services\CommissionDsa\CommissionPartenaireService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 

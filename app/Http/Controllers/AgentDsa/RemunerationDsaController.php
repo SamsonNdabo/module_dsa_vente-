@@ -30,7 +30,7 @@ class RemunerationDsaController extends Controller
     {
         return $remuneration->load([
             'agentDsa.utilisateur',
-            'commission',
+            'commissionStarehe',
             'commissionPartenaire',
             'transactionEpargne',
             'partenaire',

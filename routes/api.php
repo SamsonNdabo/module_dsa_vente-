@@ -36,6 +36,7 @@ use App\Http\Controllers\Tournee\TourneeController;
 use App\Http\Controllers\Visite\VisiteController;
 use App\Http\Controllers\Dsa\CommandeDsaController;
 use App\Http\Controllers\Dsa\LivraisonDsaController;
+use App\Http\Controllers\SeuilTransactionnelController;
 
 // ============================================================
 // ROUTE DE TEST
@@ -71,6 +72,18 @@ Route::middleware('auth:sanctum')->prefix('utilisateurs')->group(function () {
     Route::get('/agents', [UtilisateurController::class, 'agents']);
     Route::get('/{id}',   [UtilisateurController::class, 'show']);
 });
+// // routes/api.php
+// Route::middleware(['auth:sanctum'])->prefix('dsa/dashboard')->group(function () {
+//     // Agent connecté : ses propres données
+//     Route::get('/', [DashboardController::class, 'monDashboard']);
+
+//     // Superviseur connecté : son équipe
+//     Route::get('/superviseur', [DashboardController::class, 'monSuperviseur']);
+
+//     // Consultation ciblée d'un agent (superviseur/admin)
+//     Route::get('/agent/{agentDsaId}', [DashboardController::class, 'agent'])
+//         ->whereNumber('agentDsaId');
+// });
 
 // ============================================================
 // TOUTES LES AUTRES ROUTES PROTÉGÉES
@@ -79,6 +92,13 @@ Route::middleware('auth:sanctum')->group(function () {
 
     // ---------- DASHBOARD ----------
     Route::prefix('dashboard')->group(function () {
+        // Agent connecté : ses propres données
+    Route::get('/', [DashboardController::class, 'monDashboard']);
+    // Superviseur connecté : son équipe
+    Route::get('/superviseur', [DashboardController::class, 'monSuperviseur']);
+    // Consultation ciblée d'un agent (superviseur/admin)
+    Route::get('/agent/{agentDsaId}', [DashboardController::class, 'agent'])
+        ->whereNumber('agentDsaId');
         Route::get('/dsa/{agentDsaId}',            [DashboardController::class, 'dsa']);
         Route::get('/superviseur/{superviseurId}', [DashboardController::class, 'superviseur']);
         Route::get('/paie',                        [DashboardController::class, 'paie'])
@@ -153,19 +173,19 @@ Route::middleware('auth:sanctum')->group(function () {
     });
 
     // ---------- ÉPARGNE : PARAMÈTRES ----------
-    Route::prefix('epargne/parametres')->group(function () {
+    Route::prefix('parametres-epargne')->group(function () {
         Route::get('/',                    [ParametreEpargneController::class, 'index']);
         Route::get('/plafonds-applicables',[ParametreEpargneController::class, 'plafondsApplicables']);
         Route::get('/{parametre}',         [ParametreEpargneController::class, 'show']);
 
-        Route::middleware('role:SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE')->group(function () {
+       // Route::middleware('role:SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE')->group(function () {
             Route::post('/',                       [ParametreEpargneController::class, 'store']);
             Route::put('/{parametre}',             [ParametreEpargneController::class, 'update']);
             Route::patch('/{parametre}',           [ParametreEpargneController::class, 'update']);
             Route::delete('/{parametre}',          [ParametreEpargneController::class, 'destroy']);
             Route::post('/{parametre}/reactiver',  [ParametreEpargneController::class, 'reactiver']);
             Route::delete('/{parametre}/force',    [ParametreEpargneController::class, 'forceDelete']);
-        });
+       // });
     });
 
     // ---------- ÉPARGNE : STATISTIQUES ----------
@@ -251,7 +271,7 @@ Route::middleware('auth:sanctum')->group(function () {
     });
 
     // ---------- REMUNERATION-DSA ----------
-    Route::prefix('remunerations-dsa')->group(function () {
+    Route::prefix('remunerations')->group(function () {
         Route::get('/',                    [RemunerationDsaController::class, 'index']);
         Route::get('/resume',              [RemunerationDsaController::class, 'resume']);
         Route::get('/{remuneration}',      [RemunerationDsaController::class, 'show']);
@@ -294,20 +314,22 @@ Route::middleware('auth:sanctum')->group(function () {
     });
 
     // ---------- RÈGLES DE COMMISSIONS ----------
-    Route::prefix('regles-commissions')->group(function () {
+    Route::prefix('regles-commission')->group(function () {
         Route::get('/',         [RegleCommissionController::class, 'index']);
         Route::get('/resoudre', [RegleCommissionController::class, 'resoudre']);
         Route::get('/{regle}',  [RegleCommissionController::class, 'show']);
 
-        Route::middleware('role:SUPER_ADMIN,ADMIN_SYSTEME')->group(function () {
+        //Route::middleware('role:SUPER_ADMIN,ADMIN_SYSTEME')->group(function () {
             Route::post('/',                 [RegleCommissionController::class, 'store']);
             Route::put('/{regle}',           [RegleCommissionController::class, 'update']);
             Route::patch('/{regle}',         [RegleCommissionController::class, 'update']);
             Route::delete('/{regle}',        [RegleCommissionController::class, 'destroy']);
             Route::post('/{regle}/reactiver',[RegleCommissionController::class, 'reactiver']);
-        });
+        //});
     });
-
+    
+    //  SEUIL
+    Route::apiResource('seuils', SeuilTransactionnelController::class);
     // ---------- COMMISSIONS PARTENAIRES ----------
     Route::prefix('commissions-partenaires')->group(function () {
         Route::get('/',           [CommissionPartenaireController::class, 'index']);
@@ -322,8 +344,7 @@ Route::middleware('auth:sanctum')->group(function () {
     // ---------- COMMISSIONS CONSOLIDÉES ----------
     Route::prefix('commissions')->group(function () {
         Route::get('/',      [CommissionConsolideeController::class, 'index']);
-        Route::get('/bilan', [CommissionConsolideeController::class, 'bilan'])
-            ->middleware('role:SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE');
+        Route::get('/bilan', [CommissionConsolideeController::class, 'bilan']);
     });
 
     // ---------- COMMISSIONS STAREHE ----------

@@ -36,8 +36,22 @@ class ActivationSimController extends Controller
     public function show(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.sim.view');
-
-        return ActivationSim::visiblePour($request->user())->with(['client', 'produit:id,nom'])->findOrFail($id);
+    
+        $activation = ActivationSim::visiblePour($request->user())
+            ->with(['client', 'produit:id,nom'])
+            ->findOrFail($id);
+    
+        return response()->json([
+            'success' => true,
+            'data'    => array_merge($activation->toArray(), [
+                'a_preuve'            => (bool) $activation->preuve_fichier_ref,
+                'preuve_url'          => $activation->preuve_fichier_ref
+                    ? url("/api/dsa/activations-sim/{$activation->id}/preuve")
+                    : null,
+                'preuve_mime_type'    => $activation->preuve_mime_type,
+                'preuve_taille_octets'=> $activation->preuve_taille_octets,
+            ]),
+        ]);
     }
 
     /**

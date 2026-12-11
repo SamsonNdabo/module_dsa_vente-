@@ -15,7 +15,7 @@ class LigneCommande extends Model
     // =============================================
     // FILLABLE
     // =============================================
-    
+
     protected $fillable = [
         'commande_id',
         'produit_id',
@@ -25,26 +25,37 @@ class LigneCommande extends Model
         'total',
         'logisticien_id',
         'lots_fifo_utilises',
-        'imeis_utilises'
+        'imeis_utilises',
+        'metadata',
     ];
 
     // =============================================
     // CASTS
     // =============================================
-    
+
     protected $casts = [
-        'quantite' => 'integer',
-        'prix_unitaire' => 'decimal:2',
-        'remise_ligne' => 'decimal:2',
-        'total' => 'decimal:2',
+        'quantite'           => 'integer',
+        'prix_unitaire'      => 'decimal:2',
+        'remise_ligne'       => 'decimal:2',
+        'total'              => 'decimal:2',
         'lots_fifo_utilises' => 'array',
-        'imeis_utilises' => 'array'
+        'imeis_utilises'     => 'array',
+        'metadata'           => 'array',
+    ];
+
+    // =============================================
+    // APPENDS (exposés automatiquement en JSON)
+    // =============================================
+
+    protected $appends = [
+        'est_carte_sim',
+        'necessite_activation',
     ];
 
     // =============================================
     // RELATIONS
     // =============================================
-    
+
     public function commande()
     {
         return $this->belongsTo(CommandeClient::class, 'commande_id');
@@ -63,36 +74,60 @@ class LigneCommande extends Model
     // =============================================
     // ACCESSORS
     // =============================================
-    
+
     public function getTotalLigneAttribute(): float
     {
-        return ($this->prix_unitaire * $this->quantite) - $this->remise_ligne;
+        return (float) (($this->prix_unitaire * $this->quantite) - $this->remise_ligne);
+    }
+
+    /**
+     * Type canonique du produit (string ou tableau).
+     */
+    public function getTypeProduitAttribute(): ?string
+    {
+        if (! $this->produit) {
+            return null;
+        }
+
+        return is_array($this->produit->type)
+            ? ($this->produit->type[0] ?? null)
+            : $this->produit->type;
+    }
+
+    /**
+     * La ligne concerne-t-elle une carte SIM ?
+     */
+    public function getEstCarteSimAttribute(): bool
+    {
+        return $this->produit?->estCarteSim() ?? false;
+    }
+
+    /**
+     * La ligne nécessite-t-elle une activation après livraison ?
+     */
+    public function getNecessiteActivationAttribute(): bool
+    {
+        return $this->est_carte_sim;
     }
 
     // =============================================
     // MÉTHODES MÉTIER
     // =============================================
-    
-    /**
-     * Vérifie si produit avec IMEI
-     */
+
     public function utiliseImeis(): bool
     {
-        return !empty($this->imeis_utilises);
+        return ! empty($this->imeis_utilises);
     }
 
-    /**
-     * Vérifie si produit FIFO
-     */
     public function utiliseFifo(): bool
     {
-        return !empty($this->lots_fifo_utilises);
+        return ! empty($this->lots_fifo_utilises);
     }
 
     // =============================================
     // SCOPES
     // =============================================
-    
+
     public function scopeParCommande($query, $commandeId)
     {
         return $query->where('commande_id', $commandeId);
@@ -101,5 +136,13 @@ class LigneCommande extends Model
     public function scopeParProduit($query, $produitId)
     {
         return $query->where('produit_id', $produitId);
+    }
+
+    public function scopeCartesSim($query)
+    {
+        return $query->whereHas('produit', function ($q) {
+            $q->where('type', 'CARTE_SIM')
+              ->orWhereJsonContains('type', 'CARTE_SIM');
+        });
     }
 }

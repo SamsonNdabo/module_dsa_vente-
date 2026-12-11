@@ -1601,12 +1601,28 @@ class CommandeDsaService
 
     private function resultat(CommandeClient $commande, CommandeOccurrence $occurrence, string $message): array
     {
+        $commande = $commande->fresh(['occurrences', 'lignes.produit', 'client']);
+    
         return [
-            'success' => true,
-            'statut' => $occurrence->statut,
-            'message' => $message,
-            'commande' => $commande->fresh(['occurrences']),
-            'occurrence' => $occurrence->fresh(),
+            'success'              => true,
+            'statut'               => $occurrence->statut,
+            'message'              => $message,
+            'commande'             => array_merge(
+                $commande->toArray(),
+                ['lignes' => $this->enrichirLignesPourFront($commande->lignes)]
+            ),
+            'occurrence'           => $occurrence->fresh(),
+            'necessite_activation' => $commande->lignes->contains(fn ($l) => $l->produit?->estCarteSim()),
+            'cartes_sim_a_activer' => $commande->lignes
+                ->filter(fn ($l) => $l->produit?->estCarteSim())
+                ->map(fn ($l) => [
+                    'ligne_id'    => $l->id,
+                    'produit_id'  => $l->produit_id,
+                    'produit_nom' => $l->produit->nom,
+                    'quantite'    => $l->quantite,
+                ])
+                ->values()
+                ->all(),
         ];
     }
 
@@ -1694,5 +1710,37 @@ class CommandeDsaService
     
             return $commande->fresh();
         });
+    }
+
+    /**
+     * Enrichit une collection de lignes (CommandeClient::lignes) avec les flags
+     * utiles au front : type de produit, est_carte_sim, necessite_activation.
+     *
+     * @param  \Illuminate\Support\Collection<int, \App\Models\LigneCommande>  $lignes
+     * @return array<int, array<string, mixed>>
+     */
+    private function enrichirLignesPourFront(Collection $lignes): array
+    {
+        return $lignes->map(function ($ligne) {
+            $produit = $ligne->produit;
+    
+            $type = null;
+            if ($produit) {
+                $type = is_array($produit->type)
+                    ? ($produit->type[0] ?? null)
+                    : $produit->type;
+            }
+    
+            $estCarteSim = $produit && $produit->estCarteSim();
+    
+            return array_merge($ligne->toArray(), [
+                'produit' => $produit ? array_merge($produit->toArray(), [
+                    'type'             => $type,
+                    'est_carte_sim'    => (bool) $estCarteSim,
+                ]) : null,
+                'est_carte_sim'      => (bool) $estCarteSim,
+                'necessite_activation' => (bool) $estCarteSim,
+            ]);
+        })->all();
     }
 }

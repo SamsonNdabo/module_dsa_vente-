@@ -67,7 +67,7 @@ class LivraisonDsaController extends Controller
     public function show(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.livraisons.view');
-
+    
         $livraison = $this->service->livraisonVisible($request->user(), $id)
             ->load([
                 'client:id,nom_complet,code_client,telephone',
@@ -75,7 +75,7 @@ class LivraisonDsaController extends Controller
                 'factures:id,reference,total_ttc,statut,statut_logistique',
                 'commande:id,reference,total,statut,statut_logistique,mode_livraison,agent_dsa_id,succursale_assignee_id',
             ]);
-
+    
         if ($livraison->occurrence_id) {
             $livraison->setRelation(
                 'occurrence',
@@ -83,10 +83,29 @@ class LivraisonDsaController extends Controller
                     ->find($livraison->occurrence_id)
             );
         }
-
+    
+        // ✅ Preuves de livraison exposées proprement
+        $preuves = collect($livraison->preuve_livraison ?? [])
+            ->filter(fn ($chemin) => is_string($chemin) && $chemin !== '')
+            ->values()
+            ->map(function ($chemin, $index) use ($livraison) {
+                return [
+                    'index'         => $index,
+                    'chemin'        => $chemin,
+                    'nom'           => basename($chemin),
+                    'url'           => \Illuminate\Support\Facades\Storage::disk('public')->url($chemin),
+                    'existe'        => \Illuminate\Support\Facades\Storage::disk('public')->exists($chemin),
+                    'download_url'  => url("/dsa/livraisons/{$livraison->id}/preuves/{$index}"),
+                ];
+            })
+            ->all();
+    
         return response()->json([
             'success' => true,
-            'data'    => $livraison,
+            'data'    => array_merge($livraison->toArray(), [
+                'preuves_livraison' => $preuves,          // ✅ liste enrichie
+                'nombre_preuves'    => count($preuves),
+            ]),
         ]);
     }
 
@@ -99,33 +118,49 @@ class LivraisonDsaController extends Controller
      *
      * ⚠️ Le contrôle de périmètre est fait AVANT de toucher à la livraison.
      */
-    public function livrer(Request $request, int $id)
+   public function livrer(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.livraisons.gerer');
-
-        // 404 si hors périmètre : aucune information révélée sur l'existence.
+    
         $livraison = $this->service->livraisonVisible($request->user(), $id);
-
+    
         $request->validate([
             'fichiers'   => 'required|array|min:1',
             'fichiers.*' => 'file|mimes:jpg,jpeg,png,webp,pdf|max:10240',
             'notes'      => 'nullable|string|max:1000',
         ]);
-
+    
         $fichiers = $request->file('fichiers') ?? [];
         if (! is_array($fichiers)) {
             $fichiers = [$fichiers];
         }
-
+    
+        $resultat = $this->service->livrer(
+            $livraison,
+            $fichiers,
+            $request->input('notes'),
+            $request->user()
+        );
+    
+        $commande = $livraison->commande()->with('lignes.produit')->first();
+    
+        $cartesSim = collect($commande?->lignes ?? [])
+            ->filter(fn ($l) => $l->produit?->estCarteSim())
+            ->map(fn ($l) => [
+                'ligne_id'    => $l->id,
+                'produit_id'  => $l->produit_id,
+                'produit_nom' => $l->produit->nom,
+                'quantite'    => $l->quantite,
+            ])
+            ->values()
+            ->all();
+    
         return response()->json([
-            'success' => true,
-            'message' => 'Livraison clôturée.',
-            'data'    => $this->service->livrer(
-                $livraison,
-                $fichiers,
-                $request->input('notes'),
-                $request->user()
-            ),
+            'success'              => true,
+            'message'              => 'Livraison clôturée.',
+            'data'                 => $resultat,
+            'necessite_activation' => ! empty($cartesSim),
+            'cartes_sim_a_activer' => $cartesSim,
         ]);
     }
 

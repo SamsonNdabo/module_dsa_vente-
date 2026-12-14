@@ -1,4 +1,5 @@
 <?php
+// app/Services/CommandeDsaService.php
 
 namespace App\Services;
 
@@ -28,19 +29,17 @@ use Illuminate\Validation\ValidationException;
 /**
  * COMMANDES DSA — workflow centralisé, par occurrences.
  *
- *  Création   : l'agent connecté vend → succursale = succursale de SA ZONE (aucune assignation par un logisticien) ;
+ *  Création   : l'agent connecté vend → succursale = succursale de SA ZONE ;
  *               une occurrence (commande simple) ou N occurrences (commande récurrente).
- *  Occurrence : PLANIFIEE → EN_ATTENTE_PAIEMENT → ASSIGNEE (payée, stock réservé) → EN_PREPARATION (IMEI choisis)
- *               → PRETE → EN_LIVRAISON (domicile / point relais) → LIVREE ; ou PRETE → LIVREE (retrait en magasin) ; ANNULEE.
- *  Commande   : reprend le statut de son occurrence en cours (la première non terminée) ; elle n'est LIVREE que lorsque
- *               toutes ses occurrences sont terminées. L'occurrence suivante s'active dès que la précédente se termine.
- *  Paiement   : par occurrence, avec les modes existants — ESPECES (crédit de la caisse), MOBILE_MONEY (KelPay),
- *               et pour les produits partenaires (hors-caisse) ESPECES / MOBILE_MONEY / VIREMENT enregistrés sans caisse.
- *  Stock      : disponibilité vérifiée AVANT d'encaisser puis réservation à la confirmation du paiement ;
- *               sortie FIFO à l'expédition (ou à la remise au client) avec les lots des IMEI choisis.
+ *  Occurrence : PLANIFIEE → EN_ATTENTE_PAIEMENT → ASSIGNEE (payée, stock réservé) → EN_PREPARATION
+ *               → PRETE → EN_LIVRAISON (domicile / point relais) → LIVREE ; ou PRETE → LIVREE (retrait) ; ANNULEE.
+ *  Commande   : reprend le statut de son occurrence en cours ; LIVREE quand toutes terminées.
+ *  Paiement   : par occurrence — ESPECES (crédit caisse), MOBILE_MONEY (KelPay),
+ *               et hors-caisse ESPECES / MOBILE_MONEY / VIREMENT sans caisse.
+ *  Stock      : vérifié AVANT encaissement, réservé à la confirmation, sorti FIFO à l'expédition.
  *
- *  TRANSACTIONNALITÉ : toute opération métier est atomique. Les appels HTTP externes (KelPay) sont HORS transaction.
- *  Un échec d'un seul traitement annule l'intégralité de l'opération (rollback complet).
+ *  TRANSACTIONNALITÉ : toute opération métier est atomique.
+ *  Les appels HTTP externes (KelPay) sont HORS transaction.
  */
 class CommandeDsaService
 {
@@ -80,7 +79,6 @@ class CommandeDsaService
         $partenaireId = $partenaires->first();
         $horsCaisse = $partenaireId !== null;
 
-        // ① Tout le métier dans UNE seule transaction : si un seul traitement refuse, tout est annulé.
         $resultat = DB::transaction(function () use ($client, $lignes, $data, $auteur, $partenaireId, $horsCaisse) {
             $agent = $this->resoudreAgent($auteur, $data['agent_dsa_id'] ?? null);
             $succursaleId = $this->succursaleDeLAgent($agent);
@@ -129,8 +127,10 @@ class CommandeDsaService
                 $frais = (float) $this->commandes->calculerFraisLivraison($mode, $sousTotal - $remise, $succursaleId);
             }
 
+            // `agent_dsa_id` est désormais fillable → pas besoin de forceFill après coup.
             $commande = CommandeClient::create([
                 'client_id' => $client->id,
+                'agent_dsa_id' => $agent->id,
                 'statut' => 'EN_ATTENTE_PAIEMENT',
                 'statut_logistique' => 'EN_ATTENTE',
                 'sous_total' => $sousTotal,
@@ -159,8 +159,6 @@ class CommandeDsaService
                     'succursale_automatique' => true,
                 ]),
             ]);
-
-            $commande->forceFill(['agent_dsa_id' => $agent->id])->save();
 
             foreach ($prepares as $p) {
                 $ligne = LigneCommande::create([
@@ -203,7 +201,7 @@ class CommandeDsaService
             ];
         });
 
-        // ② Audit HORS transaction : un échec d'audit ne rollback PAS la commande créée.
+        // Audit HORS transaction : un échec d'audit ne rollback PAS la commande créée.
         try {
             $auteur->logAudit('DSA_COMMANDE_CREEE', null, [
                 'commande_id' => $resultat['commande']->id,
@@ -222,7 +220,7 @@ class CommandeDsaService
         return $resultat['commande'];
     }
 
-    /** Une livraison (avec ses preuves) par occurrence — y compris le retrait en magasin (preuve de remise). */
+    /** Une livraison (avec ses preuves) par occurrence — y compris le retrait en magasin. */
     private function creerLivraison(CommandeClient $commande, CommandeOccurrence $occurrence): Livraison
     {
         $client = Client::find($commande->client_id);
@@ -234,7 +232,7 @@ class CommandeDsaService
 
         $livraison = new Livraison();
         $livraison->forceFill([
-            'reference' => 'LIV'.now()->format('YmdHis').str_pad((string) $occurrence->id, 4, '0', STR_PAD_LEFT),
+            'reference' => 'LIV' . now()->format('YmdHis') . str_pad((string) $occurrence->id, 4, '0', STR_PAD_LEFT),
             'commande_id' => $commande->id,
             'occurrence_id' => $occurrence->id,
             'client_id' => $commande->client_id,
@@ -254,7 +252,7 @@ class CommandeDsaService
     }
 
     /* ═══════════════════════════════════════════════════════════
-       2. PÉRIMÈTRE ET ACCÈS
+       2. PÉRIMÈTRE ET ACCÈS — aligné sur HasVisibilityScope
        ═══════════════════════════════════════════════════════════ */
 
     public function succursaleDeLAgent(AgentDsa $agent): int
@@ -290,25 +288,41 @@ class CommandeDsaService
         return AgentDsa::visiblePour($auteur)->actifs()->findOrFail($agentId);
     }
 
+    /**
+     * Périmètre de visibilité DSA, aligné sur le trait HasVisibilityScope.
+     *
+     * 1. Agent DSA connecté → commandes de la succursale de SA zone (sa propre succursale).
+     * 2. Permission `dsa.commandes.superviser` → toutes les commandes DSA.
+     * 3. Sinon → fallback sur le trait `HasVisibilityScope::visiblePour()`
+     *    (filtre sur `utilisateur_id` / `succursale_id` / superviseur selon le rôle).
+     */
     public function commandesVisiblesPour(Utilisateur $user): Builder
     {
-        $requete = CommandeClient::query()->whereNotNull('agent_dsa_id');
-
-        $agent = $user->agentDsa;
-
-        if ($agent) {
-            $succursaleId = $agent->loadMissing('zone')->zone?->succursale_id;
-
-            return $succursaleId
-                ? $requete->where('succursale_assignee_id', $succursaleId)
-                : $requete->whereRaw('1 = 0');
+        $requete = CommandeClient::query();
+    
+        // 1. SUPER_ADMIN : voit TOUT, avant tout filtre
+        if ($user->hasRole(['SUPER_ADMIN','ADMIN'])) {
+            return $requete;
         }
-
+    
+        // 2. Permission DSA explicite : voit TOUT aussi
         if ($user->hasPermission('dsa.commandes.superviser')) {
             return $requete;
         }
-
-        return $requete->whereIn('agent_dsa_id', AgentDsa::visiblePour($user)->select('id'));
+    
+        // 3. Agent DSA : sa succursale (zone)
+        if ($agent = $user->agentDsa) {
+            $succursaleId = $agent->loadMissing('zone')->zone?->succursale_id;
+    
+            return $succursaleId
+                ? $requete->whereNotNull('agent_dsa_id')
+                           ->where('succursale_assignee_id', $succursaleId)
+                : $requete->whereRaw('1 = 0');
+        }
+    
+        // 4. Autres rôles : fallback trait (avec surcharge modèle)
+        return $requete->whereNotNull('agent_dsa_id')
+                       ->visiblePour($user);
     }
 
     public function commandeVisible(Utilisateur $user, int $id): CommandeClient
@@ -316,30 +330,54 @@ class CommandeDsaService
         return $this->commandesVisiblesPour($user)->findOrFail($id);
     }
 
-    public function exigerAcces(CommandeClient $commande, Utilisateur $user): void
+        public function exigerAcces(CommandeClient $commande, Utilisateur $user): void
     {
         if (! $commande->getAttribute('agent_dsa_id')) {
             throw new AuthorizationException("Cette commande n'est pas une commande DSA.");
         }
-
+    
+        // ═══════════════════════════════════════════════════════════
+        // 1. SUPER_ADMIN : accès total, AVANT tout test d'agent
+        // ═══════════════════════════════════════════════════════════
+        if ($user->hasRole(['SUPER_ADMIN', 'ADMIN'])) {
+            return;
+        }
+    
+        // ═══════════════════════════════════════════════════════════
+        // 2. Permission explicite de supervision DSA : accès total
+        // ═══════════════════════════════════════════════════════════
+        if ($user->hasPermission('dsa.commandes.superviser')) {
+            return;
+        }
+    
+        // ═══════════════════════════════════════════════════════════
+        // 3. Agent DSA : sa zone doit avoir une succursale
+        // ═══════════════════════════════════════════════════════════
         $agent = $user->agentDsa;
-
+    
         if ($agent) {
             if (! $agent->estActif()) {
                 throw new AuthorizationException("Votre profil agent n'est pas actif.");
             }
-
-            if ((int) $commande->succursale_assignee_id !== $this->succursaleDeLAgent($agent)) {
+    
+            $succursaleId = $agent->loadMissing('zone')->zone?->succursale_id;
+    
+            if (! $succursaleId) {
+                throw new AuthorizationException(
+                    "Votre zone n'est pas rattachée à une succursale : contactez un administrateur."
+                );
+            }
+    
+            if ((int) $commande->succursale_assignee_id !== (int) $succursaleId) {
                 throw new AuthorizationException('Cette commande appartient à une autre succursale.');
             }
-
+    
             return;
         }
-
-        if ($user->hasPermission('dsa.commandes.superviser')) {
-            return;
-        }
-
+    
+        // ═══════════════════════════════════════════════════════════
+        // 4. Fallback : agents visibles
+        // ═══════════════════════════════════════════════════════════
         if (! AgentDsa::visiblePour($user)->whereKey($commande->agent_dsa_id)->exists()) {
             throw new AuthorizationException('Cette commande est hors de votre périmètre.');
         }
@@ -370,7 +408,7 @@ class CommandeDsaService
 
         if (! in_array($mode, $autorises, true)) {
             throw ValidationException::withMessages([
-                'mode_paiement' => 'Mode de paiement invalide (autorisés : '.implode(', ', $autorises).').',
+                'mode_paiement' => 'Mode de paiement invalide (autorisés : ' . implode(', ', $autorises) . ').',
             ]);
         }
 
@@ -387,7 +425,6 @@ class CommandeDsaService
     private function payerEspeces(CommandeClient $commande, CommandeOccurrence $occurrence, array $data, Utilisateur $auteur): array
     {
         return DB::transaction(function () use ($commande, $occurrence, $data, $auteur) {
-            // 🔒 Verrou sur la commande ET l'occurrence AVANT toute lecture
             $commande = CommandeClient::with('lignes.produit')->lockForUpdate()->findOrFail($commande->id);
             $occurrence = CommandeOccurrence::lockForUpdate()->findOrFail($occurrence->id);
 
@@ -402,7 +439,6 @@ class CommandeDsaService
                 throw ValidationException::withMessages(['montant' => 'Le montant payé est inférieur au total de la commande.']);
             }
 
-            // La caisse reçoit le total ; la monnaie rendue n'y entre pas.
             $caisse = $this->crediterCaisse($commande, $total, $data['caisse_id'] ?? null, $auteur);
 
             $paiement = $this->enregistrerPaiement($commande, $occurrence, 'ESPECES', $total, 'COMPLET', $auteur, [
@@ -418,7 +454,6 @@ class CommandeDsaService
     private function payerHorsCaisse(CommandeClient $commande, CommandeOccurrence $occurrence, string $mode, array $data, Utilisateur $auteur): array
     {
         return DB::transaction(function () use ($commande, $occurrence, $mode, $data, $auteur) {
-            // 🔒 Verrou sur la commande ET l'occurrence AVANT toute lecture
             $commande = CommandeClient::with('lignes.produit')->lockForUpdate()->findOrFail($commande->id);
             $occurrence = CommandeOccurrence::lockForUpdate()->findOrFail($occurrence->id);
 
@@ -444,8 +479,7 @@ class CommandeDsaService
 
     /**
      * MOBILE_MONEY (KelPay) : demande envoyée, confirmation asynchrone via verifierPaiementMobileMoney().
-     *
-     * ⚠️ L'appel HTTP KelPay est HORS transaction (un timeout ne doit pas rollback la trace du paiement initié).
+     * ⚠️ L'appel HTTP KelPay est HORS transaction.
      */
     private function initierMobileMoney(CommandeClient $commande, CommandeOccurrence $occurrence, array $data, Utilisateur $auteur): array
     {
@@ -481,7 +515,6 @@ class CommandeDsaService
 
         // ① Créer le paiement (transaction courte, atomique).
         $paiement = DB::transaction(function () use ($commande, $occurrence, $total, $auteur, $numero) {
-            // 🔒 Verrou pour éviter deux initiations concurrentes
             $occurrence = CommandeOccurrence::lockForUpdate()->findOrFail($occurrence->id);
 
             if ($occurrence->statut !== 'EN_ATTENTE_PAIEMENT') {
@@ -511,7 +544,6 @@ class CommandeDsaService
                 "Paiement commande {$commande->reference} (occurrence {$occurrence->numero})"
             );
         } catch (\Throwable $e) {
-            // ③ Échec réseau : marquer le paiement ECHOUE dans une transaction dédiée.
             DB::transaction(fn () => $this->echecPaiement($paiement, ['error' => $e->getMessage()]));
 
             Log::error('[DSA] Erreur initiation Mobile Money commande', [
@@ -524,7 +556,6 @@ class CommandeDsaService
             throw new SouscriptionException("Impossible d'initier le paiement Mobile Money. Réessayez.", 0, $e);
         }
 
-        // ④ KelPay a répondu mais en échec métier.
         if (! KelPayService::estSucces($reponse)) {
             DB::transaction(fn () => $this->echecPaiement($paiement, ['response_kelpay' => $reponse]));
 
@@ -544,7 +575,6 @@ class CommandeDsaService
             throw new SouscriptionException("La transaction Mobile Money n'a pas retourné de référence.");
         }
 
-        // ⑤ Persister le transactionId de façon atomique.
         DB::transaction(function () use ($paiement, $reponse, $transactionId) {
             $paiement->forceFill([
                 'statut' => 'EN_ATTENTE',
@@ -566,7 +596,7 @@ class CommandeDsaService
         ];
     }
 
-    /** Vérifie auprès de KelPay et, si le paiement est confirmé, finalise l'occurrence (stock réservé → ASSIGNEE). */
+    /** Vérifie auprès de KelPay et, si confirmé, finalise l'occurrence (stock réservé → ASSIGNEE). */
     public function verifierPaiementMobileMoney(CommandeClient $commande, ?int $occurrenceId, Utilisateur $auteur): array
     {
         $this->exigerAcces($commande, $auteur);
@@ -584,7 +614,6 @@ class CommandeDsaService
             throw ValidationException::withMessages(['paiement' => 'Aucun paiement Mobile Money en attente pour cette occurrence.']);
         }
 
-        // Déjà encaissé : on rejoue seulement la réservation de stock si elle avait échoué.
         if ($paiement->statut === 'PAYE') {
             return $occurrence->statut === 'EN_ATTENTE_PAIEMENT'
                 ? $this->finaliserPaiementEncaisse($commande, $occurrence, $paiement, $auteur)
@@ -597,7 +626,6 @@ class CommandeDsaService
             throw ValidationException::withMessages(['paiement' => 'Transaction KelPay introuvable pour ce paiement.']);
         }
 
-        // ① Appel KelPay HORS transaction.
         try {
             $reponse = $this->kelPay->verifierStatut((string) $transactionId);
         } catch (\Throwable $e) {
@@ -608,7 +636,6 @@ class CommandeDsaService
 
         $statutKelPay = strtoupper(trim((string) ($reponse['transactionstatus'] ?? '')));
 
-        // ② Paiement confirmé : mise à jour + finalisation dans UNE seule transaction atomique.
         if ($statutKelPay === 'DELIVERED') {
             return DB::transaction(function () use ($commande, $occurrence, $paiement, $auteur, $reponse) {
                 $paiement = Paiement::lockForUpdate()->findOrFail($paiement->id);
@@ -631,7 +658,6 @@ class CommandeDsaService
             });
         }
 
-        // ③ Paiement en échec : marquer ECHOUE (transaction courte).
         if (in_array($statutKelPay, ['FAILED', 'FAIL', 'EXPIRED', 'CANCELLED', 'CANCELED', 'REJECTED', 'DECLINED'], true)) {
             DB::transaction(fn () => $this->echecPaiement($paiement, ['last_kelpay_status' => $statutKelPay, 'kelpay_response' => $reponse]));
 
@@ -644,7 +670,6 @@ class CommandeDsaService
             ];
         }
 
-        // ④ En attente : persister le statut (transaction courte).
         DB::transaction(function () use ($paiement, $statutKelPay) {
             $paiement->forceFill([
                 'statut' => 'EN_ATTENTE',
@@ -684,10 +709,7 @@ class CommandeDsaService
         });
     }
 
-    /**
-     * Paiement confirmé → stock RÉSERVÉ dans la succursale de la commande → occurrence ASSIGNEE (prête à préparer).
-     * Idempotent : une occurrence déjà confirmée est renvoyée telle quelle.
-     */
+    /** Paiement confirmé → stock RÉSERVÉ → occurrence ASSIGNEE. Idempotent. */
     public function confirmerPaiement(CommandeClient $commande, CommandeOccurrence $occurrence, Paiement $paiement, ?Utilisateur $auteur): array
     {
         return DB::transaction(function () use ($commande, $occurrence, $paiement, $auteur) {
@@ -698,7 +720,6 @@ class CommandeDsaService
                 return $this->resultat($commande, $occurrence, 'Paiement déjà confirmé.');
             }
 
-            // 🔒 Réservation de stock atomique : un échec rollback TOUT (caisse, paiement, occurrence)
             $this->reserverStock($commande);
 
             $occurrence = $this->transitionner($occurrence, 'ASSIGNEE', null, $auteur, [
@@ -759,7 +780,7 @@ class CommandeDsaService
         if ($jours > 0 && $occurrence->date_prevue->gt(Carbon::today()->addDays($jours))) {
             throw ValidationException::withMessages([
                 'paiement' => "Occurrence n°{$occurrence->numero} prévue le {$occurrence->date_prevue->format('d/m/Y')} : "
-                    ."le paiement (et la réservation du stock) s'ouvre {$jours} jour(s) avant la date.",
+                    . "le paiement (et la réservation du stock) s'ouvre {$jours} jour(s) avant la date.",
             ]);
         }
     }
@@ -856,9 +877,8 @@ class CommandeDsaService
 
         $deviseId = $commande->lignes->first()?->produit?->devise_id ?? 1;
 
-        // Le crédit de caisse participe à la transaction globale : un échec ultérieur le rollback.
         $this->convertir(fn () => $operationnelle->crediter(
-            $montant, $deviseId, 'Commande '.$commande->reference, $commande->reference, $auteur->id
+            $montant, $deviseId, 'Commande ' . $commande->reference, $commande->reference, $auteur->id
         ));
 
         return $operationnelle;
@@ -930,7 +950,6 @@ class CommandeDsaService
         $this->exigerAcces($commande, $auteur);
 
         return DB::transaction(function () use ($commande, $occurrenceId, $imeiSelections, $auteur) {
-            // 🔒 Verrou sur la commande AVANT toute lecture
             $commande = CommandeClient::with('lignes.produit')->lockForUpdate()->findOrFail($commande->id);
             $occurrence = $this->occurrence($commande, $occurrenceId, true);
 
@@ -1056,7 +1075,6 @@ class CommandeDsaService
         }
 
         return DB::transaction(function () use ($commande, $occurrenceId, $auteur) {
-            // 🔒 Verrou sur la commande AVANT toute lecture
             $commande = CommandeClient::with('lignes.produit')->lockForUpdate()->findOrFail($commande->id);
             $occurrence = $this->occurrence($commande, $occurrenceId, true);
 
@@ -1123,7 +1141,7 @@ class CommandeDsaService
 
     /**
      * Sortie de stock d'une occurrence : lots FIFO imposés par les IMEI choisis, IMEI → EXPEDIE.
-     * Idempotent. Atomique : un échec rollback tout le mouvement.
+     * Idempotent. Atomique.
      */
     private function sortirStock(CommandeClient $commande, CommandeOccurrence $occurrence, ?Utilisateur $auteur): array
     {
@@ -1199,10 +1217,7 @@ class CommandeDsaService
         return $details;
     }
 
-    /**
-     * Écritures comptables à la livraison, avec le coût FIFO RÉEL des mouvements de l'occurrence.
-     * Produits partenaires (hors-caisse) : aucune écriture. Idempotent.
-     */
+    /** Écritures comptables à la livraison. Produits partenaires : aucune. Idempotent. */
     private function creerEcritures(CommandeClient $commande, CommandeOccurrence $occurrence, array $details): array
     {
         if (array_key_exists('ecritures_creees', $details)) {
@@ -1250,13 +1265,13 @@ class CommandeDsaService
                 'entite_id' => $entite->id,
                 'succursale_id' => $commande->succursale_assignee_id,
                 'code' => 'FIT',
-                'operation_libelle' => 'Commande DSA '.$commande->reference.' — occurrence n°'.$occurrence->numero,
-                'libelle' => 'Vente de '.$produit->nom,
+                'operation_libelle' => 'Commande DSA ' . $commande->reference . ' — occurrence n°' . $occurrence->numero,
+                'libelle' => 'Vente de ' . $produit->nom,
                 'date_ecriture' => now()->format('Y-m-d'),
-                'reference' => 'CMD-'.$commande->reference.'-O'.$occurrence->numero.'-'.$produit->id,
+                'reference' => 'CMD-' . $commande->reference . '-O' . $occurrence->numero . '-' . $produit->id,
                 'auto_overrides' => [[
                     'id_auto' => null,
-                    'libelle' => 'Déstockage de '.$produit->nom,
+                    'libelle' => 'Déstockage de ' . $produit->nom,
                     'use_default' => false,
                     'valeur' => $cout,
                 ]],
@@ -1343,7 +1358,7 @@ class CommandeDsaService
             return [
                 'success' => true,
                 'message' => $remboursements
-                    ? 'Annulation enregistrée. Remboursement requis pour l\'occurrence : '.implode(', ', $remboursements).'.'
+                    ? 'Annulation enregistrée. Remboursement requis pour l\'occurrence : ' . implode(', ', $remboursements) . '.'
                     : 'Annulation enregistrée.',
                 'remboursement_requis' => $remboursements,
                 'commande' => $commande->fresh(['occurrences']),
@@ -1351,7 +1366,7 @@ class CommandeDsaService
         });
     }
 
-    /** Libère réservation de stock et IMEI d'une occurrence payée ; renvoie true si de l'argent a été encaissé. */
+    /** Libère réservation de stock et IMEI d'une occurrence payée ; true si argent encaissé. */
     private function libererOccurrence(CommandeClient $commande, CommandeOccurrence $occurrence): bool
     {
         if (! in_array($occurrence->statut, self::STATUTS_RESERVES, true)) {
@@ -1602,24 +1617,24 @@ class CommandeDsaService
     private function resultat(CommandeClient $commande, CommandeOccurrence $occurrence, string $message): array
     {
         $commande = $commande->fresh(['occurrences', 'lignes.produit', 'client']);
-    
+
         return [
-            'success'              => true,
-            'statut'               => $occurrence->statut,
-            'message'              => $message,
-            'commande'             => array_merge(
+            'success' => true,
+            'statut' => $occurrence->statut,
+            'message' => $message,
+            'commande' => array_merge(
                 $commande->toArray(),
                 ['lignes' => $this->enrichirLignesPourFront($commande->lignes)]
             ),
-            'occurrence'           => $occurrence->fresh(),
+            'occurrence' => $occurrence->fresh(),
             'necessite_activation' => $commande->lignes->contains(fn ($l) => $l->produit?->estCarteSim()),
             'cartes_sim_a_activer' => $commande->lignes
                 ->filter(fn ($l) => $l->produit?->estCarteSim())
                 ->map(fn ($l) => [
-                    'ligne_id'    => $l->id,
-                    'produit_id'  => $l->produit_id,
+                    'ligne_id' => $l->id,
+                    'produit_id' => $l->produit_id,
                     'produit_nom' => $l->produit->nom,
-                    'quantite'    => $l->quantite,
+                    'quantite' => $l->quantite,
                 ])
                 ->values()
                 ->all(),
@@ -1638,51 +1653,49 @@ class CommandeDsaService
             throw $e;
         }
     }
-    
+
     /**
      * Clôture une occurrence DSA (transition → LIVREE) et resynchronise la commande.
-     * Idempotent : si l'occurrence est déjà LIVREE, rien n'est fait.
+     * Idempotent.
      *
      * ⚠️ Appelée depuis LivraisonDsaService::livrer() DANS la transaction existante.
      */
-    public function clôturerOccurrence(CommandeOccurrence $occurrence, Utilisateur $auteur): CommandeOccurrence
+    public function cloturerOccurrence(CommandeOccurrence $occurrence, Utilisateur $auteur): CommandeOccurrence
     {
         return DB::transaction(function () use ($occurrence, $auteur) {
             $occurrence = CommandeOccurrence::lockForUpdate()->findOrFail($occurrence->id);
-    
+
             if ($occurrence->statut === 'LIVREE') {
                 return $occurrence;
             }
-    
-            // ⚠️ Garde : mode avec expédition → PRETE interdit, il faut EN_LIVRAISON
+
             if ($occurrence->statut === 'PRETE') {
                 $commande = $occurrence->commande()->first();
                 $mode = strtoupper($commande->mode_livraison ?? '');
-    
+
                 if (in_array($mode, self::MODES_AVEC_EXPEDITION, true)) {
                     throw ValidationException::withMessages([
                         'statut' => "Occurrence n°{$occurrence->numero} : expédier la commande avant de la livrer (mode {$mode}).",
                     ]);
                 }
             }
-    
-            // Seules PRETE (retrait) et EN_LIVRAISON (expédiée) peuvent aller en LIVREE
+
             if (! in_array($occurrence->statut, ['PRETE', 'EN_LIVRAISON'], true)) {
                 throw ValidationException::withMessages([
                     'statut' => "Occurrence n°{$occurrence->numero} : livraison impossible (statut {$occurrence->statut}).",
                 ]);
             }
-    
+
             return $this->transitionner($occurrence, 'LIVREE', null, $auteur, [
                 'date_livraison' => now(),
             ]);
         });
     }
-    
+
     /**
-     * Fallback : commande DSA sans occurrence (héritage / cas e-commerce).
-     * Marque la commande LIVREE directement, sans toucher à un éventuel statut logistique
-     * déjà terminal. Idempotent.
+     * Fallback : commande DSA sans occurrence (héritage / e-commerce).
+     * Marque la commande LIVREE directement, sans toucher à un statut logistique terminal.
+     * Idempotent.
      *
      * ⚠️ Appelée depuis LivraisonDsaService::livrer() DANS la transaction existante.
      */
@@ -1690,31 +1703,29 @@ class CommandeDsaService
     {
         return DB::transaction(function () use ($commande) {
             $commande = CommandeClient::lockForUpdate()->findOrFail($commande->id);
-    
+
             if (in_array($commande->statut, ['LIVREE', 'ANNULEE'], true)) {
-                return $commande; // idempotent
+                return $commande;
             }
-    
-            // Sécurité : on ne "livre" que ce qui a été payé au moins une fois.
+
             if (! $commande->date_paiement) {
                 throw ValidationException::withMessages([
                     'commande' => "Commande {$commande->reference} : paiement non confirmé, livraison impossible.",
                 ]);
             }
-    
+
             $commande->forceFill([
                 'statut' => 'LIVREE',
                 'statut_logistique' => 'LIVREE',
                 'date_livraison' => $commande->date_livraison ?? now(),
             ])->save();
-    
+
             return $commande->fresh();
         });
     }
 
     /**
-     * Enrichit une collection de lignes (CommandeClient::lignes) avec les flags
-     * utiles au front : type de produit, est_carte_sim, necessite_activation.
+     * Enrichit une collection de lignes pour le front (flags SIM, activation).
      *
      * @param  \Illuminate\Support\Collection<int, \App\Models\LigneCommande>  $lignes
      * @return array<int, array<string, mixed>>
@@ -1723,22 +1734,22 @@ class CommandeDsaService
     {
         return $lignes->map(function ($ligne) {
             $produit = $ligne->produit;
-    
+
             $type = null;
             if ($produit) {
                 $type = is_array($produit->type)
                     ? ($produit->type[0] ?? null)
                     : $produit->type;
             }
-    
+
             $estCarteSim = $produit && $produit->estCarteSim();
-    
+
             return array_merge($ligne->toArray(), [
                 'produit' => $produit ? array_merge($produit->toArray(), [
-                    'type'             => $type,
-                    'est_carte_sim'    => (bool) $estCarteSim,
+                    'type' => $type,
+                    'est_carte_sim' => (bool) $estCarteSim,
                 ]) : null,
-                'est_carte_sim'      => (bool) $estCarteSim,
+                'est_carte_sim' => (bool) $estCarteSim,
                 'necessite_activation' => (bool) $estCarteSim,
             ]);
         })->all();

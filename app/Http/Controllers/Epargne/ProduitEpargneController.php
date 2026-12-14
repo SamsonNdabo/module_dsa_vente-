@@ -4,7 +4,7 @@ namespace App\Http\Controllers\Epargne;
 
 use Illuminate\Validation\ValidationException;
 use App\Http\Controllers\Controller;
-use App\Models\ProduitEpargne;
+use App\Models\Epargne\ProduitEpargne;
 use Illuminate\Http\Request;
 
 class ProduitEpargneController extends Controller

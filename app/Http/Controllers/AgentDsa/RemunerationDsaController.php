@@ -7,6 +7,7 @@ use App\Models\AgentDsa\RemunerationDsa;
 use App\Services\Agent\RemunerationService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 
 class RemunerationDsaController extends Controller
 {
@@ -14,7 +15,7 @@ class RemunerationDsaController extends Controller
 
     public function index(Request $r)
     {
-        return RemunerationDsa::with(['agentDsa.utilisateur:id,nom_complet','partenaire:id,code,nom','produit:id,code,nom'])
+        $remuneration = RemunerationDsa::with(['agentDsa.utilisateur:id,nom_complet','partenaire:id,code,nom','produit:id,code,nom'])
             ->when($r->agent_dsa_id,            fn($q) => $q->where('agent_dsa_id', $r->agent_dsa_id))
             ->when($r->periode,                 fn($q) => $q->where('periode', $r->periode))
             ->when($r->statut,                  fn($q) => $q->where('statut', $r->statut))
@@ -24,6 +25,8 @@ class RemunerationDsaController extends Controller
             ->when($r->commission_id,           fn($q) => $q->where('commission_id', $r->commission_id))
             ->orderByDesc('created_at')
             ->paginate($r->per_page ?? 30);
+        
+        return $remuneration;
     }
 
     public function show(RemunerationDsa $remuneration)

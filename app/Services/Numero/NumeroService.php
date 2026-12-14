@@ -2,7 +2,7 @@
 
 namespace App\Services\Numero;
 
-use App\Models\NumeroSequence;
+use App\Models\NumeroSequence\NumeroSequence;
 use Illuminate\Support\Facades\DB;
 
 class NumeroService

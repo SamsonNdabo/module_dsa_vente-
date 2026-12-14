@@ -7,7 +7,7 @@ use App\Traits\Auditable;
 use Illuminate\Database\Eloquent\Model;
 use App\Models\{
     Devise, Partenaire\Partenaire, 
-    Epargne\ParametreEpargne, CompteEpargne
+    Epargne\ParametreEpargne, Epargne\CompteEpargne
 };
 
 class ProduitEpargne extends Model

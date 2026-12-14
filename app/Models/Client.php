@@ -329,4 +329,9 @@ class Client extends Authenticatable
               ->orWhere('raison_sociale', 'like', $t);
         });
     }
+    
+    public function setTelephoneAttribute($value)
+    {
+        $this->attributes['telephone'] = preg_replace('/[^\d+]/', '', $value);
+    }
 }

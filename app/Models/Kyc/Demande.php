@@ -2,13 +2,13 @@
 
 namespace App\Models\Kyc;
 
-use App\Models\Client;              // ⬅️ AJOUT
-use App\Models\AgentDsa;            // ⬅️ AJOUT
-use App\Models\Partenaire\Partenaire; // ⬅️ AJOUT (si pas déjà)
-use App\Models\Produit;          // ⬅️ AJOUT (si pas déjà)
-use App\Models\Utilisateur;
-use App\Models\CompteEpargne;  
+use App\Models\AgentDsa;
+use App\Models\Client;
 use App\Models\Concerns\PerimetreAgent;
+use App\Models\Epargne\CompteEpargne;
+use App\Models\Partenaire\Partenaire;
+use App\Models\Produit;
+use App\Models\Utilisateur;
 use App\Services\StatutCatalogue;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -24,7 +24,7 @@ class Demande extends Model
     protected $fillable = [
         'reference',
         'type',
-        'client_id',        // ← CORRIGÉ
+        'client_id',
         'agent_dsa_id',
         'partenaire_id',
         'produit_dsa_id',
@@ -46,11 +46,11 @@ class Demande extends Model
 
     /* ---------------- Relations ---------------- */
 
-    // Relation client
-    public function client()
+    public function client(): BelongsTo
     {
-        return $this->belongsTo(Client::class, 'client_id');   // ← était ClientDsa
+        return $this->belongsTo(Client::class, 'client_id');
     }
+
     public function agent(): BelongsTo
     {
         return $this->belongsTo(AgentDsa::class, 'agent_dsa_id');
@@ -76,7 +76,6 @@ class Demande extends Model
         return $this->hasOne(KycDossier::class);
     }
 
-    
     public function compte(): HasOne
     {
         return $this->hasOne(CompteEpargne::class, 'demande_id');

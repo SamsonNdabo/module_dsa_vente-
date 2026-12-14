@@ -4,9 +4,9 @@ namespace App\Services\Epargne;
 
 
 use App\Models\{
-    CompteEpargne, ProduitEpargne, TransactionEpargne,
-    ParametreEpargne, Transaction_Globale,
-    Client,RemunerationDsa,RegleCommission,
+    Epargne\CompteEpargne, Epargne\ProduitEpargne, Transaction\TransactionEpargne,
+    Epargne\ParametreEpargne, Transaction\Transaction_Globale,
+    Client,AgentDsa\RemunerationDsa,CommissionDsa\RegleCommission
 };
 use App\Services\Numero\NumeroService;
 use Illuminate\Support\Facades\DB;

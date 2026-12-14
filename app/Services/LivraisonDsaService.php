@@ -126,47 +126,44 @@ class LivraisonDsaService
         if ($livraison->statut === 'LIVREE') {
             throw ValidationException::withMessages(['statut' => 'Livraison déjà clôturée.']);
         }
-
+    
         if (empty($fichiers)) {
             throw ValidationException::withMessages(['fichiers' => 'Au moins une preuve de livraison est obligatoire.']);
         }
-
+    
         $cheminsUploades = [];
-
+    
         try {
             $livraison = DB::transaction(function () use ($livraison, $fichiers, $notes, $auteur, &$cheminsUploades) {
                 $livraison = Livraison::lockForUpdate()->findOrFail($livraison->id);
-
+    
                 if ($livraison->statut === 'LIVREE') {
                     throw ValidationException::withMessages(['statut' => 'Livraison déjà clôturée.']);
                 }
-
+    
                 $commande = $livraison->commande()
                     ->with(['lignes.produit', 'succursaleAssignee.entite'])
                     ->first();
-
+    
                 if (! $commande) {
                     throw ValidationException::withMessages(['commande' => 'Commande introuvable pour cette livraison.']);
                 }
-
+    
                 $succursaleId = $livraison->succursale_id ?? $commande->succursale_assignee_id;
-
+    
                 if (! $succursaleId) {
                     throw ValidationException::withMessages(['succursale' => 'Succursale introuvable pour la livraison.']);
                 }
-
-                // L'occurrence liée (peut être null pour une commande héritée)
+    
                 $occurrence = $livraison->occurrence_id
                     ? CommandeOccurrence::find($livraison->occurrence_id)
                     : null;
-
-                // Si l'occurrence est déjà LIVREE (livrée via CommandeDsaService), la vente est
-                // déjà comptabilisée : on ne refait ni stock ni écritures, on clôture juste la preuve.
+    
                 $dejaLivree = $occurrence && $occurrence->statut === 'LIVREE';
-
+    
                 $produitsPartenaires = ($commande->metadata['circuit'] ?? null) === 'HORS_CAISSE';
                 $entite = $commande->succursaleAssignee?->entite;
-
+    
                 // ═══════════════════════════════════════════════════════════
                 // 1) Stock + IMEI + écritures comptables (si pas déjà fait)
                 // ═══════════════════════════════════════════════════════════
@@ -176,25 +173,25 @@ class LivraisonDsaService
                         if (! $produit) {
                             continue;
                         }
-
+    
                         $stock = StockSuccursale::where('succursale_id', $succursaleId)
                             ->where('produit_id', $ligne->produit_id)
                             ->lockForUpdate()
                             ->first();
-
+    
                         if (! $stock) {
                             throw ValidationException::withMessages([
                                 'stock' => "Aucun stock enregistré pour « {$produit->nom} ».",
                             ]);
                         }
-
+    
                         if ($stock->quantite_reserve < $ligne->quantite) {
                             throw ValidationException::withMessages([
                                 'stock' => "Réservation insuffisante pour « {$produit->nom} » ".
                                     "(réservé : {$stock->quantite_reserve}, demandé : {$ligne->quantite}).",
                             ]);
                         }
-
+    
                         $imeiIds = [];
                         if ($produit->gere_imei) {
                             $imeiIds = $commande->occurrences()
@@ -206,7 +203,7 @@ class LivraisonDsaService
                                 ->values()
                                 ->all();
                         }
-
+    
                         $options = [
                             'demande_parent_id'  => $commande->id,
                             'reference_document' => $commande->reference,
@@ -220,7 +217,7 @@ class LivraisonDsaService
                                 'ligne_commande_id' => $ligne->id,
                             ],
                         ];
-
+    
                         if ($produit->gere_imei && $imeiIds) {
                             $imeis = ProduitImei::whereIn('id', $imeiIds)
                                 ->where('commande_id', $commande->id)
@@ -231,49 +228,70 @@ class LivraisonDsaService
                                 ])
                                 ->lockForUpdate()
                                 ->get();
-
+    
                             if ($imeis->count() !== count($imeiIds)) {
                                 throw ValidationException::withMessages([
                                     'imeis' => "« {$produit->nom} » : IMEI introuvables pour la livraison.",
                                 ]);
                             }
                         }
-
+    
                         $mouvement = $stock->expedier((int) $ligne->quantite, $options);
-
+    
                         if ($produit->gere_imei && $imeiIds) {
                             $this->imeiService->verifierImeisApresSortie($imeiIds, $mouvement);
                             $this->imeiService->marquerImeisLivres($imeiIds, $commande->id);
                         }
-
+    
+                        // ═══════════════════════════════════════════════════
+                        // ÉCRITURE COMPTABLE
+                        // ═══════════════════════════════════════════════════
                         if (! $produitsPartenaires) {
                             if (! $entite) {
                                 throw ValidationException::withMessages([
                                     'ecriture' => 'Aucune entité comptable pour la succursale de la commande.',
                                 ]);
                             }
-
-                            // Montant de la vente : total ligne réel, sinon prix TTC, sinon prix de vente
-                            $montantVente = (float) (
-                                $ligne->total
-                                ?: (($produit->prix_vente_TTC ?? $produit->prix_vente ?? 0) * $ligne->quantite)
-                            );
-
-                            if ($montantVente > 0) {
+    
+                            // 1) HT de vente = prix_vente (HT) × quantité
+                            $prixVenteHT  = (float) ($produit->prix_vente ?? 0);
+                            $montantVenteHT = round($prixVenteHT * (int) $ligne->quantite, 2);
+    
+                            if ($montantVenteHT <= 0 && (float) $ligne->total_ht > 0) {
+                                $montantVenteHT = round((float) $ligne->total_ht, 2);
+                            }
+    
+                            if ($montantVenteHT > 0) {
+    
+                                // 2) Coût HT d'achat du lot FIFO
                                 if ($mouvement && (float) $mouvement->cout_total > 0) {
-                                    $cout = (float) $mouvement->cout_total;
+                                    $coutHT = (float) $mouvement->cout_total;
                                 } elseif ($mouvement && (float) $mouvement->cout_unitaire > 0) {
-                                    $cout = (float) $mouvement->cout_unitaire * $ligne->quantite;
+                                    $coutHT = (float) $mouvement->cout_unitaire * (int) $ligne->quantite;
                                 } else {
-                                    $cout = (float) ($produit->prix_achat ?? 0) * $ligne->quantite;
-                                    Log::warning('[DSA] Coût FIFO absent, repli sur le prix d\'achat', [
+                                    $coutHT = (float) ($produit->prix_achat ?? 0) * (int) $ligne->quantite;
+                                    Log::warning('[DSA] Coût FIFO HT absent, repli sur prix_achat produit', [
                                         'livraison' => $livraison->reference,
                                         'produit'   => $produit->nom,
                                     ]);
                                 }
-
+    
+                                // ⚠️ Si vos cout_total/cout_unitaire sont TTC, décommentez :
+                                // $tauxTVA = (float) ($produit->tva ?? 16);
+                                // $coutHT  = $coutHT / (1 + $tauxTVA / 100);
+    
+                                $coutHT = round($coutHT, 2);
+    
+                                // 3) TTC de vente = prix_vente_TTC × quantité
+                                $prixVenteTTC    = (float) ($produit->prix_vente_TTC ?? $produit->prix_vente ?? 0);
+                                $montantVenteTTC = round($prixVenteTTC * (int) $ligne->quantite, 2);
+    
+                                if ($montantVenteTTC <= 0 && (float) $ligne->total_ttc > 0) {
+                                    $montantVenteTTC = round((float) $ligne->total_ttc, 2);
+                                }
+    
                                 $resultat = $this->ecritureService->creerEcritureSimple([
-                                    'montant'           => $montantVente,
+                                    'montant'           => $montantVenteHT,                 // ✅ HT
                                     'entite_id'         => $entite->id,
                                     'succursale_id'     => $succursaleId,
                                     'code'              => 'FIT',
@@ -281,14 +299,22 @@ class LivraisonDsaService
                                     'libelle'           => 'Vente de '.$produit->nom,
                                     'date_ecriture'     => now()->format('Y-m-d'),
                                     'reference'         => 'LIV-'.$livraison->reference.'-'.$produit->id,
-                                    'auto_overrides'    => [[
-                                        'id_auto'     => null,
-                                        'libelle'     => 'Déstockage de '.$produit->nom,
-                                        'use_default' => false,
-                                        'valeur'      => $cout,
-                                    ]],
+                                    'auto_overrides'    => [
+                                        [
+                                            'id_auto'     => null,
+                                            'libelle'     => 'Déstockage de '.$produit->nom,
+                                            'use_default' => false,
+                                            'valeur'      => $coutHT,                       // ✅ coût HT lot FIFO
+                                        ],
+                                        [
+                                            'id_auto'     => null,
+                                            'libelle'     => 'Vente au comptant',
+                                            'use_default' => false,
+                                            'valeur'      => $montantVenteTTC,              // ✅ prix_vente_TTC × qte
+                                        ],
+                                    ],
                                 ]);
-
+    
                                 if (isset($resultat['success']) && $resultat['success'] === false) {
                                     throw ValidationException::withMessages([
                                         'ecriture' => $resultat['message'] ?? 'Erreur création écriture comptable.',
@@ -298,62 +324,62 @@ class LivraisonDsaService
                         }
                     }
                 }
-
+    
                 // ═══════════════════════════════════════════════════════════
-                // 2) Upload des preuves (rollback disque si échec)
+                // 2) Upload des preuves
                 // ═══════════════════════════════════════════════════════════
                 $chemins = [];
                 foreach ($fichiers as $fichier) {
                     if (! $fichier instanceof UploadedFile) {
                         throw ValidationException::withMessages(['fichiers' => 'Fichier invalide.']);
                     }
-
+    
                     $chemin = $fichier->store('livraisons/preuves', 'public');
                     if (! $chemin) {
                         throw new \RuntimeException('Impossible de stocker la preuve de livraison.');
                     }
-
+    
                     $chemins[] = $chemin;
                 }
                 $cheminsUploades = $chemins;
-
+    
                 $preuvesExistantes = $livraison->preuve_livraison ?? [];
                 if (! is_array($preuvesExistantes)) {
                     $preuvesExistantes = [];
                 }
-
+    
                 $livraison->forceFill([
                     'statut'                  => 'LIVREE',
                     'preuve_livraison'        => array_merge($preuvesExistantes, $chemins),
                     'date_livraison_reelle'   => now(),
                     'instructions_livraison'  => $notes ?? $livraison->instructions_livraison,
                 ])->save();
-
+    
                 $livraison->ajouterHistorique('LIVREE', $dejaLivree
                     ? 'Preuves ajoutées (livraison déjà clôturée côté commande)'
                     : 'Livraison clôturée avec preuves');
-
+    
                 // ═══════════════════════════════════════════════════════════
                 // 3) COHÉRENCE COMMANDE / OCCURRENCE
                 // ═══════════════════════════════════════════════════════════
                 $commandeService = app(\App\Services\CommandeDsaService::class);
-
+    
                 if ($livraison->occurrence_id) {
                     if ($occurrence && $occurrence->statut !== 'LIVREE') {
-                        $commandeService->clôturerOccurrence($occurrence, $auteur);
+                        $commandeService->cloturerOccurrence($occurrence, $auteur);
                     }
                 } else {
                     $commandeService->cloturerCommandeSansOccurrence($commande);
                 }
-
+    
                 return $livraison->fresh();
             });
-
+    
             // ═══════════════════════════════════════════════════════════
-            // 4) Cartes SIM à activer (hors transaction, purement informatif)
+            // 4) Cartes SIM à activer (informatif)
             // ═══════════════════════════════════════════════════════════
             $commande = $livraison->commande()->with('lignes.produit')->first();
-
+    
             $cartesSim = collect($commande?->lignes ?? [])
                 ->filter(fn ($l) => $l->produit?->estCarteSim())
                 ->map(fn ($l) => [
@@ -364,7 +390,7 @@ class LivraisonDsaService
                 ])
                 ->values()
                 ->all();
-
+    
             return [
                 'livraison'            => $livraison,
                 'necessite_activation' => ! empty($cartesSim),
@@ -381,12 +407,12 @@ class LivraisonDsaService
                     ]);
                 }
             }
-
+    
             Log::error('[DSA] Échec livraison — rollback complet', [
                 'livraison_id' => $livraison->id,
                 'error'        => $e->getMessage(),
             ]);
-
+    
             throw $e;
         }
     }

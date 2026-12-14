@@ -6,7 +6,7 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use App\Traits\Auditable;
 use Illuminate\Database\Eloquent\Model;
 use App\Models\{
-    CompteEpargne, AgentDsa\AgentDsa, Devise, Utilisateur, Partenaire\Partenaire
+    Epargne\CompteEpargne, AgentDsa\AgentDsa, Devise, Utilisateur, Partenaire\Partenaire
 };
 
 class TransactionEpargne extends Model

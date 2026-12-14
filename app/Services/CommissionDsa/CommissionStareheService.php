@@ -3,8 +3,8 @@
 namespace App\Services\CommissionDsa;
 
 use App\Models\{
-    CommissionStarehe, TransactionEpargne, CompteEpargne,
-    RegleCommission, RemunerationDsa,
+    CommissionDsa\CommissionStarehe, Transaction\TransactionEpargne, Epargne\CompteEpargne,
+    CommissionDsa\RegleCommission, AgentDsa\RemunerationDsa,
 };
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;

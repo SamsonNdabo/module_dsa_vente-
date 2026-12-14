@@ -14,7 +14,7 @@ use App\Http\Controllers\Partenaire\PartenaireController;
 use App\Http\Controllers\Campagne\CampagneController;
 use App\Http\Controllers\Zone\ZoneController;
 use App\Http\Controllers\Produit\ProduitController;
-use App\Http\Controllers\Produit\ProduitEpargneController;
+use App\Http\Controllers\Epargne\ProduitEpargneController;
 
 use App\Http\Controllers\Devise\DeviseController;
 use App\Http\Controllers\Dsa\RegleKycPartenaireController;
@@ -37,6 +37,7 @@ use App\Http\Controllers\Visite\VisiteController;
 use App\Http\Controllers\Dsa\CommandeDsaController;
 use App\Http\Controllers\Dsa\LivraisonDsaController;
 use App\Http\Controllers\SeuilTransactionnelController;
+use App\Http\Controllers\Dsa\ImportClientDsaController;
 
 // ============================================================
 // ROUTE DE TEST
@@ -276,12 +277,12 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/resume',              [RemunerationDsaController::class, 'resume']);
         Route::get('/{remuneration}',      [RemunerationDsaController::class, 'show']);
 
-        Route::middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE')->group(function () {
+        //Route::middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE')->group(function () {
             Route::post('/{remuneration}/valider',      [RemunerationDsaController::class, 'valider']);
             Route::post('/{remuneration}/payer',        [RemunerationDsaController::class, 'payer']);
             Route::post('/{remuneration}/annuler',      [RemunerationDsaController::class, 'annuler']);
             Route::post('/payer-masse',                 [RemunerationDsaController::class, 'payerMasse']);
-        });
+        //});
     });
     
 
@@ -333,12 +334,13 @@ Route::middleware('auth:sanctum')->group(function () {
     // ---------- COMMISSIONS PARTENAIRES ----------
     Route::prefix('commissions-partenaires')->group(function () {
         Route::get('/',           [CommissionPartenaireController::class, 'index']);
-        Route::get('/stats',      [CommissionPartenaireController::class, 'stats']);
         Route::get('/en-attente', [CommissionPartenaireController::class, 'enAttente']);
+        Route::get('/{commissionPartenaire}', [CommissionPartenaireController::class, 'show']);
+        Route::get('/stats',      [CommissionPartenaireController::class, 'stats']);
 
-        Route::middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE')->group(function () {
+        //Route::middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE')->group(function () {
             Route::post('/{commissionPartenaire}/reception', [CommissionPartenaireController::class, 'reception']);
-        });
+        //});
     });
 
     // ---------- COMMISSIONS CONSOLIDÉES ----------
@@ -398,11 +400,13 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/',                               [ClientDsaController::class, 'index']);
         Route::get('/options',                        [ClientDsaController::class, 'options']);
         Route::get('/clients-pos-disponibles',        [ClientDsaController::class, 'clientsPosDisponibles']);
+        Route::get('/import/modele', [ImportClientDsaController::class, 'downloadModele']);
         Route::post('/',                              [ClientDsaController::class, 'store']);
         Route::get('/{id}',                           [ClientDsaController::class, 'show'])->whereNumber('id');
         Route::put('/{id}',                           [ClientDsaController::class, 'update'])->whereNumber('id');
         Route::delete('/{id}',                        [ClientDsaController::class, 'destroy'])->whereNumber('id');
         Route::post('/{id}/statut',                   [ClientDsaController::class, 'changerStatut'])->whereNumber('id');
+        Route::post('/import',       [ImportClientDsaController::class, 'importer']);
     });
 
     // ---------- KYC ----------

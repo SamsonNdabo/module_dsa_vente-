@@ -1209,18 +1209,22 @@ class POSService
 
             try {
                 $result = $this->ecritureService->creerEcritureSimple([
-                    'montant'           => $montantProduitHT,
-                    'entite_id'         => $entite->id,
-                    'succursale_id'     => $facture->succursale_id,
-                    'code'              => 'FIT',
+                    'montant' => $montantProduitHT,
+                    'entite_id' => $entite->id,
+                    'succursale_id' => $facture->succursale_id,
+                    'code' => 'FIT',
                     'operation_libelle' => 'Vente au comptant',
-                    'libelle'           => 'Vente de ' . $produit->nom . ' au comptant,' . $facture->reference,
-                    'date_ecriture'     => now()->format('Y-m-d'),
-                    'reference'         => 'FAC-' . $facture->reference . '-' . $produit->id,
-                    'auto_overrides'    => [
+                    'libelle' => 'Vente de ' . $produit->nom . ' au comptant,' . $facture->reference,
+                    'date_ecriture' => now()->format('Y-m-d'),
+                    'reference' => 'FAC-' . $facture->reference . '-' . $produit->id,
+                    'auto_overrides' => [
                         [
                             'libelle' => 'Déstockage de ' . $produit->nom,
-                            'valeur'  => $montantDestockage,
+                            'valeur' => $montantDestockage,
+                        ],
+                        [
+                            'libelle' => 'Vente au comptant',
+                            'valeur' => $produit->prix_vente_TTC * $ligne->quantite,   // ✅ corrigé
                         ],
                     ],
                 ]);

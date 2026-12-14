@@ -4,6 +4,7 @@ namespace App\Http\Controllers\CommissionDsa;
 
 use App\Http\Controllers\Controller;
 use App\Models\CommissionDsa\CommissionPartenaire;
+use App\Models\AgentDsa\AgentDsa;
 use App\Services\CommissionDsa\CommissionPartenaireService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -22,6 +23,19 @@ class CommissionPartenaireController extends Controller
             ->paginate($r->per_page ?? 30);
     }
 
+    public function show(CommissionPartenaire $commissionPartenaire)
+    {
+        return $commissionPartenaire->load([
+            'produit',
+            'devise',
+            'partenaire',
+            'transactionEpargne',
+            'validePar',
+            'remunerations',
+        ]);
+    }
+
+    
     public function reception(Request $r, CommissionPartenaire $commissionPartenaire)
     {
         $data = $r->validate([

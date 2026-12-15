@@ -6,16 +6,11 @@ use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
-/**
- * Carte SIM d'un client : numéro de téléphone + date + statut (ACTIVE / DESACTIVE), avec sa preuve.
- * Les colonnes de lien (produit, facture, ligne, commande, agent, référence) sont renseignées par le système.
- */
 class ActivationSim extends Model
 {
     public const STATUT_ACTIVE = 'ACTIVE';
     public const STATUT_DESACTIVE = 'DESACTIVE';
 
-    /** Deux statuts, pas plus. */
     public const STATUTS = [self::STATUT_ACTIVE, self::STATUT_DESACTIVE];
 
     protected $table = 'activations_sim';
@@ -28,6 +23,7 @@ class ActivationSim extends Model
         'facture_id',
         'ligne_facture_id',
         'commande_id',
+        'ligne_commande_id',   // ✅ ajouté
         'numero_telephone',
         'statut',
         'date_statut',
@@ -43,7 +39,6 @@ class ActivationSim extends Model
         'preuve_taille_octets' => 'integer',
     ];
 
-    /** Le chemin du fichier n'est jamais exposé : la preuve se télécharge par l'endpoint dédié. */
     protected $hidden = ['preuve_fichier_ref'];
 
     protected $appends = ['a_preuve'];
@@ -73,6 +68,12 @@ class ActivationSim extends Model
     public function commande(): BelongsTo
     {
         return $this->belongsTo(CommandeClient::class, 'commande_id');
+    }
+
+    // ✅ nouvelle relation
+    public function ligneCommande(): BelongsTo
+    {
+        return $this->belongsTo(LigneCommande::class, 'ligne_commande_id');
     }
 
     public function preuveUploadeePar(): BelongsTo
@@ -119,7 +120,6 @@ class ActivationSim extends Model
         return $q->where('agent_dsa_id', $agentId);
     }
 
-    /** Admin : tout ; superviseur : son périmètre ; agent : ses cartes ; autres : rien. */
     public function scopeVisiblePour(Builder $q, Utilisateur $u): Builder
     {
         if ($u->hasRole(['SUPER_ADMIN', 'ADMIN_DSA'])) {

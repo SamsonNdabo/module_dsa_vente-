@@ -7,6 +7,7 @@ use App\Http\Controllers\Dsa\Concerns\ExigePermission;
 use App\Models\CommandeOccurrence;
 use App\Models\Facture;
 use App\Models\Livraison;
+use App\Services\ActivationSimService;
 use App\Services\LivraisonDsaService;
 use Illuminate\Http\Request;
 
@@ -14,17 +15,17 @@ class LivraisonDsaController extends Controller
 {
     use ExigePermission;
 
-    public function __construct(private LivraisonDsaService $service) {}
+    public function __construct(
+        private LivraisonDsaService $service,
+        private ActivationSimService $activationSim,
+    ) {}
 
     /**
      * GET /dsa/livraisons?statut=EN_ATTENTE|LIVREE|...|TOUS&q=&occurrence_id=
      *
-     * Sans statut : livraisons en attente.
-     * Un agent DSA ne voit QUE les livraisons de ses propres commandes
-     * (filtre appliqué par LivraisonDsaService::visiblesPour()).
-     *
-     * ✅ Ajout : chaque livraison expose `necessite_activation` et
-     *    `cartes_sim_a_activer` (calculés depuis commande.lignes.produit).
+     * ✅ chaque livraison expose :
+     *   - necessite_activation (true tant qu'il reste des SIM non traitées)
+     *   - cartes_sim_a_activer  (détail par ligne avec état enregistrees/activees/avec_preuve/toutes_traitees)
      */
     public function index(Request $request)
     {
@@ -62,21 +63,13 @@ class LivraisonDsaController extends Controller
 
         $paginator = $query->latest('id')->paginate(min($request->integer('per_page', 20), 100));
 
-        // ✅ Enrichit chaque livraison avec les flags SIM
         $paginator->getCollection()->transform(function ($livraison) {
-            $cartesSim = collect($livraison->commande?->lignes ?? [])
-                ->filter(fn ($l) => $l->produit?->estCarteSim())
-                ->map(fn ($l) => [
-                    'ligne_id'    => $l->id,
-                    'produit_id'  => $l->produit_id,
-                    'produit_nom' => $l->produit->nom,
-                    'quantite'    => (int) $l->quantite,
-                ])
-                ->values()
-                ->all();
+            $etat = $livraison->commande
+                ? $this->activationSim->etatSimPourCommande($livraison->commande)
+                : ['necessite_activation' => false, 'cartes_sim' => []];
 
-            $livraison->setAttribute('necessite_activation', ! empty($cartesSim));
-            $livraison->setAttribute('cartes_sim_a_activer', $cartesSim);
+            $livraison->setAttribute('necessite_activation', $etat['necessite_activation']);
+            $livraison->setAttribute('cartes_sim_a_activer', $etat['cartes_sim']);
 
             return $livraison;
         });
@@ -87,11 +80,10 @@ class LivraisonDsaController extends Controller
     /**
      * GET /dsa/livraisons/{id}
      *
-     * Utilise livraisonVisible() : applique le périmètre AVANT le findOrFail
-     * (=> 404 si hors périmètre, sans révéler l'existence).
-     *
-     * ✅ Ajout : `necessite_activation` + `cartes_sim_a_activer` dans data.
-     *    `preuves_livraison` et `nombre_preuves` restent identiques.
+     * ✅ data contient :
+     *   - preuves_livraison / nombre_preuves (inchangés)
+     *   - necessite_activation  (recalculé depuis activation_sims)
+     *   - cartes_sim_a_activer  (détail par ligne avec enregistrees/activees/avec_preuve/toutes_traitees)
      */
     public function show(Request $request, int $id)
     {
@@ -115,7 +107,7 @@ class LivraisonDsaController extends Controller
             );
         }
 
-        // ✅ Preuves de livraison exposées proprement (inchangé)
+        // Preuves de livraison (inchangé)
         $preuves = collect($livraison->preuve_livraison ?? [])
             ->filter(fn ($chemin) => is_string($chemin) && $chemin !== '')
             ->values()
@@ -131,26 +123,18 @@ class LivraisonDsaController extends Controller
             })
             ->all();
 
-        // ✅ Signalement carte SIM (aligné sur livrer())
-        $cartesSim = collect($livraison->commande?->lignes ?? [])
-            ->filter(fn ($l) => $l->produit?->estCarteSim())
-            ->map(fn ($l) => [
-                'ligne_id'    => $l->id,
-                'produit_id'  => $l->produit_id,
-                'produit_nom' => $l->produit->nom,
-                'quantite'    => (int) $l->quantite,
-            ])
-            ->values()
-            ->all();
+        // ✅ État réel des SIM (basé sur activation_sims)
+        $etatSim = $livraison->commande
+            ? $this->activationSim->etatSimPourCommande($livraison->commande)
+            : ['necessite_activation' => false, 'cartes_sim' => []];
 
         return response()->json([
             'success' => true,
             'data'    => array_merge($livraison->toArray(), [
                 'preuves_livraison'    => $preuves,
                 'nombre_preuves'       => count($preuves),
-                // ✅ Nouveaux flags (ajoutés à côté de l'existant)
-                'necessite_activation' => ! empty($cartesSim),
-                'cartes_sim_a_activer' => $cartesSim,
+                'necessite_activation' => $etatSim['necessite_activation'],
+                'cartes_sim_a_activer' => $etatSim['cartes_sim'],
             ]),
         ]);
     }
@@ -159,12 +143,8 @@ class LivraisonDsaController extends Controller
      * POST /dsa/livraisons/{id}/livrer (multipart/form-data)
      *   fichiers[] : preuve(s), obligatoire(s) — notes : optionnel
      *
-     * Origine occurrence de commande : stock, IMEI, écritures et statuts sont traités
-     * dans le même geste par LivraisonDsaService::livrer().
-     *
-     * ⚠️ Le contrôle de périmètre est fait AVANT de toucher à la livraison.
-     *
-     * ✅ Inchangé : les flags SIM étaient déjà renvoyés ici.
+     * ✅ Inchangé : nécessite_activation et cartes_sim_a_activer déjà renvoyés.
+     *    On les recalcule via etatSimPourCommande() pour être cohérent avec show().
      */
     public function livrer(Request $request, int $id)
     {
@@ -192,31 +172,19 @@ class LivraisonDsaController extends Controller
 
         $commande = $livraison->commande()->with('lignes.produit')->first();
 
-        $cartesSim = collect($commande?->lignes ?? [])
-            ->filter(fn ($l) => $l->produit?->estCarteSim())
-            ->map(fn ($l) => [
-                'ligne_id'    => $l->id,
-                'produit_id'  => $l->produit_id,
-                'produit_nom' => $l->produit->nom,
-                'quantite'    => $l->quantite,
-            ])
-            ->values()
-            ->all();
+        $etatSim = $commande
+            ? $this->activationSim->etatSimPourCommande($commande)
+            : ['necessite_activation' => false, 'cartes_sim' => []];
 
         return response()->json([
             'success'              => true,
             'message'              => 'Livraison clôturée.',
             'data'                 => $resultat,
-            'necessite_activation' => ! empty($cartesSim),
-            'cartes_sim_a_activer' => $cartesSim,
+            'necessite_activation' => $etatSim['necessite_activation'],
+            'cartes_sim_a_activer' => $etatSim['cartes_sim'],
         ]);
     }
 
-    /**
-     * GET /dsa/livraisons/{id}/preuves/{index}
-     *
-     * Téléchargement d'une preuve : périmètre vérifié avant lecture du fichier.
-     */
     public function telechargerPreuve(Request $request, int $id, int $index)
     {
         $this->exiger($request, 'dsa.livraisons.view');
@@ -231,15 +199,6 @@ class LivraisonDsaController extends Controller
         ]);
     }
 
-    /**
-     * GET /dsa/factures/{id}/livraison
-     *
-     * Retourne la facture + sa livraison éventuelle.
-     *
-     * ⚠️ Vérification du périmètre :
-     *   - si la facture a une livraison → exigerAcces() sur la livraison
-     *   - sinon → vérifier que la facture relève bien du périmètre de l'agent
-     */
     public function pourFacture(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.livraisons.view');
@@ -272,13 +231,6 @@ class LivraisonDsaController extends Controller
        GARDE-FOUS INTERNES
        ═══════════════════════════════════════════════════════════ */
 
-    /**
-     * Vérifie qu'une facture SANS livraison relève bien du périmètre de l'utilisateur.
-     * - SUPER_ADMIN / permission globale : OK
-     * - Agent DSA : la facture doit être liée à une commande dont agent_dsa_id = agent.id
-     * - Superviseur / Chef d'agence : la facture doit être rattachée à sa succursale
-     * - Sinon : 403
-     */
     private function exigerAccesFacture(Facture $facture, $user): void
     {
         if ($user->hasRole(['SUPER_ADMIN']) || $user->hasPermission('dsa.livraisons.superviser')) {

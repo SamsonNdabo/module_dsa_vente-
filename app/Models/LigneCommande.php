@@ -94,17 +94,27 @@ class LigneCommande extends Model
             : $this->produit->type;
     }
 
-    /**
-     * La ligne concerne-t-elle une carte SIM ?
-     */
-    public function getEstCarteSimAttribute(): bool
+   public function getEstCarteSimAttribute(): bool
     {
-        return $this->produit?->estCarteSim() ?? false;
+        if (! $this->produit) {
+            return false;
+        }
+    
+        // Lecture brute : 'CARTE_SIM' (ENUM) — insensible aux casts/accesseurs
+        $type = $this->produit->getRawOriginal('type');
+    
+        // Fallback si la relation a été chargée avec un select partiel
+        if ($type === null) {
+            $type = Produit::whereKey($this->produit_id)->value('type');
+        }
+    
+        if (is_array($type)) {
+            $type = $type[0] ?? null;
+        }
+    
+        return is_string($type) && strtoupper(trim($type)) === 'CARTE_SIM';
     }
-
-    /**
-     * La ligne nécessite-t-elle une activation après livraison ?
-     */
+    
     public function getNecessiteActivationAttribute(): bool
     {
         return $this->est_carte_sim;

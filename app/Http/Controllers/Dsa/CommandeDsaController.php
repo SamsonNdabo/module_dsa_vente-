@@ -137,7 +137,8 @@ class CommandeDsaController extends Controller
         return $this->service->commandeVisible($request->user(), $id)->load([
             'client:id,nom_complet,code_client,telephone',
             'succursaleAssignee:id,nom',
-            'lignes.produit:id,nom,code_barre,gere_imei,devise_id',
+            // ✅ `type` ajouté au select : indispensable pour est_carte_sim / necessite_activation
+            'lignes.produit:id,nom,code_barre,type,gere_imei,devise_id',
             'lignes.produit.devise:id,code,symbole',
             'occurrences.livraison',
             'paiements',

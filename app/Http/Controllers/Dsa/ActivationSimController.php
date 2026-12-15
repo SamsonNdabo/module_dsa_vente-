@@ -6,7 +6,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Controllers\Dsa\Concerns\ExigePermission;
 use App\Models\ActivationSim;
 use App\Models\Client;
-use App\Models\Facture; 
+use App\Models\Facture;
 use App\Services\ActivationSimService;
 use Illuminate\Http\Request;
 use Illuminate\Validation\Rule;
@@ -36,11 +36,11 @@ class ActivationSimController extends Controller
     public function show(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.sim.view');
-    
+
         $activation = ActivationSim::visiblePour($request->user())
             ->with(['client', 'produit:id,nom'])
             ->findOrFail($id);
-    
+
         return response()->json([
             'success' => true,
             'data'    => array_merge($activation->toArray(), [
@@ -67,8 +67,10 @@ class ActivationSimController extends Controller
             'numero_telephone' => 'required|string|max:20',
             'date' => 'required|date|before_or_equal:today',
             'statut' => ['required', Rule::in(ActivationSim::STATUTS)],
-            'produit_id' => 'nullable|integer|exists:produits,id',
+            // ✅ `produit` (singulier) — conforme au dump SQL
+            'produit_id' => 'nullable|integer|exists:produit,id',
             'facture_id' => 'nullable|integer|exists:factures,id',
+            // ⚠️ À confirmer avec `SHOW TABLES LIKE '%facture%';`
             'ligne_facture_id' => 'nullable|integer|exists:ligne_factures,id',
         ]);
 
@@ -102,8 +104,10 @@ class ActivationSimController extends Controller
         $data = $request->validate([
             'client_id' => 'nullable|integer|exists:clients,id',
             'facture_id' => 'nullable|integer|exists:factures,id',
-            'commande_id' => 'nullable|integer|exists:commande_clients,id',
-            'produit_id' => 'nullable|integer|exists:produits,id',
+            // ✅ CORRIGÉ : `commandes` au lieu de `commande_clients`
+            'commande_id' => 'nullable|integer|exists:commandes,id',
+            // ✅ `produit` (singulier)
+            'produit_id' => 'nullable|integer|exists:produit,id',
             'numero_telephone' => 'required|string|max:20',
             'date' => 'nullable|date|before_or_equal:today',
             'notes' => 'nullable|string|max:1000',
@@ -264,7 +268,8 @@ class ActivationSimController extends Controller
 
         $data = $request->validate([
             'lignes' => 'required|array|min:1',
-            'lignes.*.ligne_facture_id' => 'required|integer|exists:lignes_factures,id',
+            // ⚠️ À confirmer avec `SHOW TABLES LIKE '%facture%';`
+            'lignes.*.ligne_facture_id' => 'required|integer|exists:ligne_factures,id',
             'lignes.*.cartes' => 'required|array|min:1',
             'lignes.*.cartes.*.numero_telephone' => 'required|string|max:20',
             'lignes.*.cartes.*.date' => 'required|date|before_or_equal:today',

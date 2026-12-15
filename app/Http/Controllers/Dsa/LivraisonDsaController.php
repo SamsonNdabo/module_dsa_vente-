@@ -22,6 +22,9 @@ class LivraisonDsaController extends Controller
      * Sans statut : livraisons en attente.
      * Un agent DSA ne voit QUE les livraisons de ses propres commandes
      * (filtre appliqué par LivraisonDsaService::visiblesPour()).
+     *
+     * ✅ Ajout : chaque livraison expose `necessite_activation` et
+     *    `cartes_sim_a_activer` (calculés depuis commande.lignes.produit).
      */
     public function index(Request $request)
     {
@@ -34,6 +37,8 @@ class LivraisonDsaController extends Controller
             ->with([
                 'client:id,nom_complet,code_client,telephone',
                 'commande:id,reference,agent_dsa_id,succursale_assignee_id,mode_livraison,total,statut',
+                // ✅ Nécessaire pour détecter les cartes SIM dans la liste
+                'commande.lignes.produit:id,nom,code_barre,type,gere_imei,devise_id',
             ])
             ->when(
                 $statut !== '' && $statut !== 'TOUS',
@@ -55,7 +60,28 @@ class LivraisonDsaController extends Controller
                 });
             });
 
-        return $query->latest('id')->paginate(min($request->integer('per_page', 20), 100));
+        $paginator = $query->latest('id')->paginate(min($request->integer('per_page', 20), 100));
+
+        // ✅ Enrichit chaque livraison avec les flags SIM
+        $paginator->getCollection()->transform(function ($livraison) {
+            $cartesSim = collect($livraison->commande?->lignes ?? [])
+                ->filter(fn ($l) => $l->produit?->estCarteSim())
+                ->map(fn ($l) => [
+                    'ligne_id'    => $l->id,
+                    'produit_id'  => $l->produit_id,
+                    'produit_nom' => $l->produit->nom,
+                    'quantite'    => (int) $l->quantite,
+                ])
+                ->values()
+                ->all();
+
+            $livraison->setAttribute('necessite_activation', ! empty($cartesSim));
+            $livraison->setAttribute('cartes_sim_a_activer', $cartesSim);
+
+            return $livraison;
+        });
+
+        return $paginator;
     }
 
     /**
@@ -63,19 +89,24 @@ class LivraisonDsaController extends Controller
      *
      * Utilise livraisonVisible() : applique le périmètre AVANT le findOrFail
      * (=> 404 si hors périmètre, sans révéler l'existence).
+     *
+     * ✅ Ajout : `necessite_activation` + `cartes_sim_a_activer` dans data.
+     *    `preuves_livraison` et `nombre_preuves` restent identiques.
      */
     public function show(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.livraisons.view');
-    
+
         $livraison = $this->service->livraisonVisible($request->user(), $id)
             ->load([
                 'client:id,nom_complet,code_client,telephone',
                 'livreur:id,nom_complet',
                 'factures:id,reference,total_ttc,statut,statut_logistique',
                 'commande:id,reference,total,statut,statut_logistique,mode_livraison,agent_dsa_id,succursale_assignee_id',
+                // ✅ Nécessaire pour détecter les cartes SIM
+                'commande.lignes.produit:id,nom,code_barre,type,gere_imei,devise_id',
             ]);
-    
+
         if ($livraison->occurrence_id) {
             $livraison->setRelation(
                 'occurrence',
@@ -83,8 +114,8 @@ class LivraisonDsaController extends Controller
                     ->find($livraison->occurrence_id)
             );
         }
-    
-        // ✅ Preuves de livraison exposées proprement
+
+        // ✅ Preuves de livraison exposées proprement (inchangé)
         $preuves = collect($livraison->preuve_livraison ?? [])
             ->filter(fn ($chemin) => is_string($chemin) && $chemin !== '')
             ->values()
@@ -99,12 +130,27 @@ class LivraisonDsaController extends Controller
                 ];
             })
             ->all();
-    
+
+        // ✅ Signalement carte SIM (aligné sur livrer())
+        $cartesSim = collect($livraison->commande?->lignes ?? [])
+            ->filter(fn ($l) => $l->produit?->estCarteSim())
+            ->map(fn ($l) => [
+                'ligne_id'    => $l->id,
+                'produit_id'  => $l->produit_id,
+                'produit_nom' => $l->produit->nom,
+                'quantite'    => (int) $l->quantite,
+            ])
+            ->values()
+            ->all();
+
         return response()->json([
             'success' => true,
             'data'    => array_merge($livraison->toArray(), [
-                'preuves_livraison' => $preuves,          // ✅ liste enrichie
-                'nombre_preuves'    => count($preuves),
+                'preuves_livraison'    => $preuves,
+                'nombre_preuves'       => count($preuves),
+                // ✅ Nouveaux flags (ajoutés à côté de l'existant)
+                'necessite_activation' => ! empty($cartesSim),
+                'cartes_sim_a_activer' => $cartesSim,
             ]),
         ]);
     }
@@ -117,33 +163,35 @@ class LivraisonDsaController extends Controller
      * dans le même geste par LivraisonDsaService::livrer().
      *
      * ⚠️ Le contrôle de périmètre est fait AVANT de toucher à la livraison.
+     *
+     * ✅ Inchangé : les flags SIM étaient déjà renvoyés ici.
      */
-   public function livrer(Request $request, int $id)
+    public function livrer(Request $request, int $id)
     {
         $this->exiger($request, 'dsa.livraisons.gerer');
-    
+
         $livraison = $this->service->livraisonVisible($request->user(), $id);
-    
+
         $request->validate([
             'fichiers'   => 'required|array|min:1',
             'fichiers.*' => 'file|mimes:jpg,jpeg,png,webp,pdf|max:10240',
             'notes'      => 'nullable|string|max:1000',
         ]);
-    
+
         $fichiers = $request->file('fichiers') ?? [];
         if (! is_array($fichiers)) {
             $fichiers = [$fichiers];
         }
-    
+
         $resultat = $this->service->livrer(
             $livraison,
             $fichiers,
             $request->input('notes'),
             $request->user()
         );
-    
+
         $commande = $livraison->commande()->with('lignes.produit')->first();
-    
+
         $cartesSim = collect($commande?->lignes ?? [])
             ->filter(fn ($l) => $l->produit?->estCarteSim())
             ->map(fn ($l) => [
@@ -154,7 +202,7 @@ class LivraisonDsaController extends Controller
             ])
             ->values()
             ->all();
-    
+
         return response()->json([
             'success'              => true,
             'message'              => 'Livraison clôturée.',

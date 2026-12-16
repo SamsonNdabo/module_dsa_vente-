@@ -6,7 +6,8 @@ use App\Models\AgentDsa;
 use App\Models\Client;
 use App\Models\CommandeClient;
 use App\Models\CommandeOccurrence;
-use App\Models\Commission;
+use App\Models\CommissionDsa\CommissionStarehe;
+use App\Models\Campagne\CampagneOperation;
 use App\Models\EpargneTransaction;
 use App\Models\Livraison;
 use App\Models\PlainteSuggestion;
@@ -79,43 +80,41 @@ class DashboardDsaService
 
     public function blocVentes(int $agentId, Carbon $debut, Carbon $fin): array
     {
+        $commandeTable = (new CommandeClient)->getTable();
+        $produitTable  = (new Produit)->getTable();
+
         $base = CommandeClient::where('agent_dsa_id', $agentId)
             ->whereBetween('created_at', [$debut, $fin]);
 
-        // Ventes confirmées (statut LIVREE = vente effectivement réalisée)
         $ventesConfirmees = (clone $base)
             ->whereIn('statut', ['LIVREE'])
             ->count();
 
-        // Ventes brouillon (créées mais non finalisées)
         $brouillons = (clone $base)
             ->where('statut', 'BROUILLON')
             ->count();
 
-        // Montant total vendu (sur les ventes livrées)
         $montantTotal = (float) (clone $base)
             ->where('statut', 'LIVREE')
             ->sum('total');
 
-        // Volume par produit — via les lignes de commandes livrées
         $parProduit = DB::table('lignes_commande')
-            ->join('commandes_clients', 'lignes_commande.commande_id', '=', 'commandes_clients.id')
-            ->join('produit', 'lignes_commande.produit_id', '=', 'produit.id')
-            ->where('commandes_clients.agent_dsa_id', $agentId)
-            ->where('commandes_clients.statut', 'LIVREE')
-            ->whereBetween('commandes_clients.created_at', [$debut, $fin])
+            ->join($commandeTable, 'lignes_commande.commande_id', '=', "{$commandeTable}.id")
+            ->join($produitTable, 'lignes_commande.produit_id', '=', "{$produitTable}.id")
+            ->where("{$commandeTable}.agent_dsa_id", $agentId)
+            ->where("{$commandeTable}.statut", 'LIVREE')
+            ->whereBetween("{$commandeTable}.created_at", [$debut, $fin])
             ->select(
-                'produit.id',
-                'produit.nom',
+                "{$produitTable}.id",
+                "{$produitTable}.nom",
                 DB::raw('SUM(lignes_commande.quantite) as quantite'),
                 DB::raw('SUM(lignes_commande.total) as montant')
             )
-            ->groupBy('produit.id', 'produit.nom')
+            ->groupBy("{$produitTable}.id", "{$produitTable}.nom")
             ->orderByDesc('quantite')
             ->get()
             ->toArray();
 
-        // KPI spécifiques du cahier des charges
         $kpiProduits = $this->kpiProduitsSpecifiques($agentId, $debut, $fin);
 
         return [
@@ -137,7 +136,8 @@ class DashboardDsaService
      */
     private function kpiProduitsSpecifiques(int $agentId, Carbon $debut, Carbon $fin): array
     {
-        $produits = Produit::all(['id', 'nom', 'categorie']);
+        $commandeTable = (new CommandeClient)->getTable();
+        $produits = Produit::all(['id', 'nom']);
 
         $matchKpi = function (string $needle) use ($produits): array {
             return $produits
@@ -161,18 +161,17 @@ class DashboardDsaService
             }
 
             $row = DB::table('lignes_commande')
-                ->join('commandes_clients', 'lignes_commande.commande_id', '=', 'commandes_clients.id')
+                ->join($commandeTable, 'lignes_commande.commande_id', '=', "{$commandeTable}.id")
                 ->whereIn('lignes_commande.produit_id', $ids)
-                ->where('commandes_clients.agent_dsa_id', $agentId)
-                ->where('commandes_clients.statut', 'LIVREE')
-                ->whereBetween('commandes_clients.created_at', [$debut, $fin])
+                ->where("{$commandeTable}.agent_dsa_id", $agentId)
+                ->where("{$commandeTable}.statut", 'LIVREE')
+                ->whereBetween("{$commandeTable}.created_at", [$debut, $fin])
                 ->selectRaw('COALESCE(SUM(lignes_commande.quantite),0) as q, COALESCE(SUM(lignes_commande.total),0) as m')
                 ->first();
 
             $result[$key] = ['quantite' => (int) ($row->q ?? 0), 'montant' => round((float) ($row->m ?? 0), 2)];
         }
 
-        // SIM activées : si vous avez une table `sim_activations` liée à l'agent
         $result['sim_activees'] = $this->simActivees($agentId, $debut, $fin);
 
         return $result;
@@ -378,52 +377,74 @@ class DashboardDsaService
         $agent = AgentDsa::find($agentId);
         if (!$agent) return [];
 
-        $base = Commission::where('agent_dsa_id', $agentId)
+        $base = CommissionStarehe::where('agent_dsa_id', $agentId)
             ->whereBetween('created_at', [$debut, $fin]);
 
-        $payees = (clone $base)->where('statut', 'PAYEE');
-
         return [
-            'total_commission'   => round((float) (clone $base)->sum('montant_total'), 2),
-            'commission_payee'   => round((float) (clone $payees)->sum('montant_total'), 2),
-            'commission_attente' => round((float) (clone $base)->whereIn('statut', ['CALCULEE', 'EN_ATTENTE'])->sum('montant_total'), 2),
+            'total_commission'   => round((float) (clone $base)->sum('montant_theorique'), 2),
+            'commission_payee'   => round((float) (clone $base)->where('statut', 'RECUE')->sum('montant_recu'), 2),
+            'commission_attente' => round((float) (clone $base)->where('statut', 'CALCULEE')->sum('montant_theorique'), 2),
             'nombre_commissions' => (clone $base)->count(),
             'par_module'         => (clone $base)
-                ->select('module', DB::raw('SUM(montant_total) as total'))
-                ->groupBy('module')
-                ->pluck('total', 'module')
+                ->select('type_operation', DB::raw('SUM(montant_theorique) as total'))
+                ->groupBy('type_operation')
+                ->pluck('total', 'type_operation')
                 ->toArray(),
         ];
     }
-
     /* ═══════════════════════════════════════════════════════════
        9. PERFORMANCE / OBJECTIFS
        ═══════════════════════════════════════════════════════════ */
 
     public function blocPerformance(int $agentId, Carbon $debut, Carbon $fin): array
     {
-        $agent = AgentDsa::with('objectifs')->find($agentId);
+        $agent = AgentDsa::find($agentId);
+        if (!$agent) {
+            return [];
+        }
 
-        $objectifs = $agent?->objectifs ?? [];
-        $ventesRealisees = CommandeClient::where('agent_dsa_id', $agentId)
-            ->whereBetween('created_at', [$debut, $fin])
-            ->where('statut', 'LIVREE')
-            ->sum('total');
+        // Opérations comptabilisées dans l'objectif sur la période
+        $opsObjectif = CampagneOperation::pourAgent($agentId)
+            ->dansObjectif()
+            ->sansBonus()
+            ->entreDates($debut, $fin);
 
-        $clientsCrees = Client::where('agent_dsa_id', $agentId)
-            ->whereBetween('created_at', [$debut, $fin])
-            ->count();
+        $ventesRealisees = (float) (clone $opsObjectif)
+            ->duType('VENTE')
+            ->sum('montant_operation');
+
+        $clientsRealises = (int) (clone $opsObjectif)
+            ->duType('CREATION_CLIENT')
+            ->sum('quantite_operation');
+
+        // Fallback sur les tables principales si aucune opération campagne n'est enregistrée
+        if ($ventesRealisees <= 0) {
+            $ventesRealisees = (float) CommandeClient::where('agent_dsa_id', $agentId)
+                ->whereBetween('created_at', [$debut, $fin])
+                ->where('statut', 'LIVREE')
+                ->sum('total');
+        }
+
+        if ($clientsRealises <= 0) {
+            $clientsRealises = Client::where('agent_dsa_id', $agentId)
+                ->whereBetween('created_at', [$debut, $fin])
+                ->count();
+        }
+
+        // Cibles : à remplacer par les colonnes exactes de Campagne ou d'un modèle Objectif si existant
+        $objectifVentes  = 0.0;
+        $objectifClients = 0;
 
         return [
-            'objectif_ventes'  => (float) ($objectifs['ventes'] ?? 0),
-            'ventes_realisees' => round((float) $ventesRealisees, 2),
-            'taux_atteinte_ventes_pct' => !empty($objectifs['ventes'])
-                ? round(min(100, ($ventesRealisees / $objectifs['ventes']) * 100), 2)
+            'objectif_ventes'           => $objectifVentes,
+            'ventes_realisees'          => round($ventesRealisees, 2),
+            'taux_atteinte_ventes_pct'  => $objectifVentes > 0
+                ? round(min(100, ($ventesRealisees / $objectifVentes) * 100), 2)
                 : 0,
-            'objectif_clients' => (int) ($objectifs['clients'] ?? 0),
-            'clients_realises' => $clientsCrees,
-            'taux_atteinte_clients_pct' => !empty($objectifs['clients'])
-                ? round(min(100, ($clientsCrees / $objectifs['clients']) * 100), 2)
+            'objectif_clients'          => $objectifClients,
+            'clients_realises'          => $clientsRealises,
+            'taux_atteinte_clients_pct' => $objectifClients > 0
+                ? round(min(100, ($clientsRealises / $objectifClients) * 100), 2)
                 : 0,
         ];
     }
@@ -476,20 +497,22 @@ class DashboardDsaService
 
     public function blocTopProduits(int $agentId, Carbon $debut, Carbon $fin): array
     {
+        $commandeTable = (new CommandeClient)->getTable();
+        $produitTable  = (new Produit)->getTable();
+
         return DB::table('lignes_commande')
-            ->join('commandes_clients', 'lignes_commande.commande_id', '=', 'commandes_clients.id')
-            ->join('produit', 'lignes_commande.produit_id', '=', 'produit.id')
-            ->where('commandes_clients.agent_dsa_id', $agentId)
-            ->where('commandes_clients.statut', 'LIVREE')
-            ->whereBetween('commandes_clients.created_at', [$debut, $fin])
+            ->join($commandeTable, 'lignes_commande.commande_id', '=', "{$commandeTable}.id")
+            ->join($produitTable, 'lignes_commande.produit_id', '=', "{$produitTable}.id")
+            ->where("{$commandeTable}.agent_dsa_id", $agentId)
+            ->where("{$commandeTable}.statut", 'LIVREE')
+            ->whereBetween("{$commandeTable}.created_at", [$debut, $fin])
             ->select(
-                'produit.id',
-                'produit.nom',
-                'produit.categorie',
+                "{$produitTable}.id",
+                "{$produitTable}.nom",
                 DB::raw('SUM(lignes_commande.quantite) as quantite'),
                 DB::raw('SUM(lignes_commande.total) as montant')
             )
-            ->groupBy('produit.id', 'produit.nom', 'produit.categorie')
+            ->groupBy("{$produitTable}.id", "{$produitTable}.nom")
             ->orderByDesc('quantite')
             ->limit(10)
             ->get()
@@ -556,11 +579,10 @@ class DashboardDsaService
                                     ->whereBetween('created_at', [$debut, $fin])->count(),
             'commandes'      => CommandeClient::whereIn('agent_dsa_id', $agentsIds)
                                     ->whereBetween('created_at', [$debut, $fin])->count(),
-            'commission'     => round((float) Commission::whereIn('agent_dsa_id', $agentsIds)
-                                    ->whereBetween('created_at', [$debut, $fin])->sum('montant_total'), 2),
+            'commission'     => round((float) CommissionStarehe::whereIn('agent_dsa_id', $agentsIds)
+                                    ->whereBetween('created_at', [$debut, $fin])->sum('montant_theorique'), 2),
         ];
     }
-
     public function resumeAgent(?AgentDsa $agent): array
     {
         if (!$agent) return [];

@@ -1,255 +1,151 @@
 <?php
-// app/Traits/HasRole.php
 
 namespace App\Traits;
 
 use App\Models\Role;
-use App\Models\Permission;
+use Illuminate\Auth\Access\AuthorizationException;
 
 trait HasRole
 {
-    /**
-     * Relation avec le rôle
-     */
     public function role()
     {
         return $this->belongsTo(Role::class, 'role_id');
     }
 
-    /**
-     * Vérifier si l'utilisateur a un rôle spécifique
-     */
     public function hasRole($roleCode): bool
     {
         if (!$this->role) {
             return false;
         }
-
-        if (is_string($roleCode)) {
-            return $this->role->code === $roleCode;
-        }
-
         if ($roleCode instanceof Role) {
             return $this->role->id === $roleCode->id;
         }
 
-        return false;
+        return in_array($this->role->code, (array) $roleCode, true);
     }
 
-    /**
-     * Vérifier si l'utilisateur a au moins un des rôles
-     */
     public function hasAnyRole(array $roleCodes): bool
     {
-        if (!$this->role) {
-            return false;
-        }
-
-        return in_array($this->role->code, $roleCodes);
+        return $this->hasRole($roleCodes);
     }
 
-    /**
-     * Vérifier si l'utilisateur a tous les rôles (utile si jamais plusieurs rôles)
-     */
     public function hasAllRoles(array $roleCodes): bool
     {
-        if (!$this->role) {
-            return false;
-        }
-
-        // Si l'utilisateur n'a qu'un seul rôle, il ne peut pas avoir tous les rôles
-        return false;
+        return count($roleCodes) === 1 && $this->hasRole($roleCodes);
     }
 
-    /**
-     * Assigner un rôle à l'utilisateur
-     */
     public function assignRole($role): self
     {
         if (is_string($role)) {
             $role = Role::where('code', $role)->first();
         }
-
         if (!$role) {
             throw new \Exception('Rôle non trouvé');
         }
 
+        $this->verifierDroitSurRole($role->niveau_acces ?? 0);
         $this->role_id = $role->id;
         $this->save();
+        $this->unsetRelation('role');
 
         return $this;
     }
 
-    /**
-     * Retirer le rôle de l'utilisateur
-     */
     public function removeRole(): self
     {
+        $this->verifierDroitSurRole(0);
         $this->role_id = null;
         $this->save();
+        $this->unsetRelation('role');
 
         return $this;
     }
 
-    /**
-     * Changer le rôle de l'utilisateur
-     */
     public function syncRoles($role): self
     {
         return $this->assignRole($role);
     }
 
-    /**
-     * Obtenir le nom du rôle
-     */
-    public function getRoleNameAttribute(): ?string
+    private function verifierDroitSurRole(int $niveauCible): void
     {
-        return $this->role?->nom_role;
+        $acteur = auth()->user();
+
+        // Seeders et commandes console : aucun acteur connecté.
+        if (!$acteur) {
+            if (!app()->runningInConsole()) {
+                throw new AuthorizationException('Action non autorisée');
+            }
+
+            return;
+        }
+
+        if ($acteur->id === $this->id) {
+            throw new AuthorizationException('Vous ne pouvez pas modifier votre propre rôle');
+        }
+
+        if ($acteur->hasRole('SUPER_ADMIN')) {
+            return;
+        }
+
+        if ($niveauCible >= $acteur->role_level || $this->role_level >= $acteur->role_level) {
+            throw new AuthorizationException('Niveau de rôle insuffisant');
+        }
     }
 
-    /**
-     * Obtenir le code du rôle
-     */
-    public function getRoleCodeAttribute(): ?string
-    {
-        return $this->role?->code;
-    }
+    public function getRoleNameAttribute(): ?string { return $this->role?->nom_role; }
+    public function getRoleCodeAttribute(): ?string { return $this->role?->code; }
+    public function getRoleLevelAttribute(): int { return $this->role?->niveau_acces ?? 0; }
 
-    /**
-     * Obtenir le niveau d'accès du rôle
-     */
-    public function getRoleLevelAttribute(): int
-    {
-        return $this->role?->niveau_acces ?? 0;
-    }
-
-    /**
-     * Vérifier si l'utilisateur est un administrateur
-     */
     public function isAdmin(): bool
     {
-        return $this->hasAnyRole(['ADMIN_SYSTEME','CHEF_AGENCE', 'SUPER_ADMIN']);
+        return $this->hasAnyRole(['ADMIN_SYSTEME', 'CHEF_AGENCE', 'SUPER_ADMIN']);
     }
 
-    /**
-     * Vérifier si l'utilisateur est un superviseur
-     */
-    public function isSupervisor(): bool
-    {
-        return $this->hasRole('SUPERVISEUR');
-    }
+    public function isSupervisor(): bool { return $this->hasRole('SUPERVISEUR'); }
+    public function isCashier(): bool { return $this->hasRole('CAISSIER'); }
 
-    /**
-     * Vérifier si l'utilisateur est un caissier
-     */
-    public function isCashier(): bool
-    {
-        return $this->hasRole('CAISSIER');
-    }
-
-    /**
-     * Vérifier si l'utilisateur a une permission spécifique
-     */
     public function hasPermission($permissionCode): bool
     {
-        if (!$this->role) {
-            return false;
+        return $this->role && $this->role->hasPermission($permissionCode);
+    }
+
+    public function hasAnyPermission($permissionCodes): bool
+    {
+        foreach ($permissionCodes as $code) {
+            if ($this->hasPermission($code)) {
+                return true;
+            }
         }
 
-        return $this->role->permissions()
-            ->where('permission_code', $permissionCode)
-            ->exists();
+        return false;
     }
 
-    /**
-     * Vérifier si l'utilisateur a au moins une des permissions
-     */
-    public function hasAnyPermission(array $permissionCodes): bool
+    public function hasAllPermissions($permissionCodes): bool
     {
-        if (!$this->role) {
-            return false;
+        foreach ($permissionCodes as $code) {
+            if (!$this->hasPermission($code)) {
+                return false;
+            }
         }
 
-        return $this->role->permissions()
-            ->whereIn('permission_code', $permissionCodes)
-            ->exists();
+        return true;
     }
 
-    /**
-     * Vérifier si l'utilisateur a toutes les permissions
-     */
-    public function hasAllPermissions(array $permissionCodes): bool
-    {
-        if (!$this->role) {
-            return false;
-        }
+    public function getPermissionsAttribute() { return $this->role?->permissions ?? collect(); }
+    public function getPermissionCodesAttribute() { return $this->permissions->pluck('permission_code'); }
+    public function hasMinimumLevel(int $requiredLevel): bool { return $this->role_level >= $requiredLevel; }
 
-        $userPermissionCodes = $this->role->permissions()
-            ->pluck('permission_code')
-            ->toArray();
-
-        return count(array_intersect($permissionCodes, $userPermissionCodes)) === count($permissionCodes);
-    }
-
-    /**
-     * Obtenir toutes les permissions de l'utilisateur
-     */
-    public function getPermissionsAttribute()
-    {
-        return $this->role?->permissions ?? collect();
-    }
-
-    /**
-     * Obtenir les codes des permissions
-     */
-    public function getPermissionCodesAttribute()
-    {
-        return $this->permissions->pluck('permission_code');
-    }
-
-    /**
-     * Vérifier si l'utilisateur a un niveau d'accès suffisant
-     */
-    public function hasMinimumLevel(int $requiredLevel): bool
-    {
-        return $this->role_level >= $requiredLevel;
-    }
-
-    /**
-     * Vérifier si l'utilisateur peut accéder à une succursale
-     */
     public function canAccessSuccursale($succursaleId): bool
     {
-        // Admin peut tout voir
-        if ($this->isAdmin()) {
+        if ($this->hasAnyRole(['SUPER_ADMIN', 'ADMIN_SYSTEME'])
+            || $this->hasAnyPermission(['view-all-succursales', 'view-all-agences'])) {
             return true;
         }
 
-        // Sinon, vérifier que c'est sa succursale
-        return $this->succursale_id == $succursaleId;
+        return $this->succursale_id !== null && $this->succursale_id == $succursaleId;
     }
 
-    /**
-     * Vérifier si l'utilisateur peut gérer les utilisateurs
-     */
-    public function canManageUsers(): bool
-    {
-        return $this->hasAnyPermission(['create-users', 'edit-users', 'delete-users']);
-    }
-
-    /**
-     * Vérifier si l'utilisateur peut gérer les caisses
-     */
-    public function canManageCaisses(): bool
-    {
-        return $this->hasAnyPermission(['create-caisses', 'edit-caisses', 'delete-caisses']);
-    }
-
-    /**
-     * Vérifier si l'utilisateur peut effectuer des opérations de caisse
-     */
-    public function canOperateCaisse(): bool
-    {
-        return $this->hasPermission('operate-caisses') || $this->isCashier();
-    }
+    public function canManageUsers(): bool { return $this->hasAnyPermission(['create-users', 'edit-users', 'delete-users']); }
+    public function canManageCaisses(): bool { return $this->hasAnyPermission(['create-caisses', 'edit-caisses', 'delete-caisses']); }
+    public function canOperateCaisse(): bool { return $this->hasPermission('operate-caisses') || $this->isCashier(); }
 }

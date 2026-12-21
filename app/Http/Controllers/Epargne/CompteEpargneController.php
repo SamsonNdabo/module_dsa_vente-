@@ -28,12 +28,12 @@ class CompteEpargneController extends Controller
         $data = $r->validate([
             'client_id'          => 'required|exists:clients,id',
             'produit_epargne_id' => 'required|exists:produits_epargne,id',
-            'agent_dsa_id'       => 'nullable|exists:agents_dsa,id',
-            'succursale_id'      => 'nullable|exists:succursales,id',
+            'agent_dsa_id'       => 'required|exists:agents_dsa,id',
+            'succursale_id'      => 'required|exists:succursales,id',
         ]);
 
         $compte = $this->service->ouvrirCompte($data, auth()->id());
-        return response()->json($compte->load(['client','produit','devise']), 201);
+        return response()->json($compte->load(['client','produit','devise','agentDsa', 'succursale']), 201);
     }
 
     public function show(CompteEpargne $compte)

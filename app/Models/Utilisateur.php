@@ -1,67 +1,52 @@
 <?php
-// app/Models/Utilisateur.php
 
 namespace App\Models;
 
-use Illuminate\Database\Eloquent\Factories\HasFactory;
-use Illuminate\Foundation\Auth\User as Authenticatable;
-use Illuminate\Notifications\Notifiable;
-use Laravel\Sanctum\HasApiTokens;
-use Illuminate\Database\Eloquent\SoftDeletes;
-use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Mail;
+use App\Mail\TwoFactorCodeMail;
+use App\Models\AgentDsa\AgentDsa;
 use App\Traits\Auditable;
 use App\Traits\HasRole;
-use App\Mail\TwoFactorCodeMail;
-use PragmaRX\Google2FA\Google2FA;
+use Illuminate\Database\Eloquent\Factories\HasFactory;
+use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Foundation\Auth\User as Authenticatable;
+use Illuminate\Notifications\Notifiable;
+use Illuminate\Support\Arr;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
+use Laravel\Sanctum\HasApiTokens;
+use PragmaRX\Google2FA\Google2FA;
 
 class Utilisateur extends Authenticatable
 {
     use HasApiTokens, HasFactory, Notifiable, SoftDeletes, Auditable, HasRole;
 
+    private const SENSIBLES = [
+        'password_hash', 'salt', 'two_factor_secret',
+        'two_factor_recovery_codes', 'remember_token',
+    ];
+
     protected $table = 'utilisateurs';
     protected $guard_name = 'api';
     protected $primaryKey = 'id';
 
+    // role_id, statut et password_hash restent assignables tant que le
+    // contrôleur de gestion des utilisateurs n'a pas été audité.
     protected $fillable = [
-        'matricule',
-        'nom_complet',
-        'email',
-        'telephone',
-        'role_id',
-        'succursale_id',
-        'nom_utilisateur',
-        'password_hash',
-        'salt',
-        'two_factor_secret',
-        'two_factor_authentification',
-        'two_factor_confirmed_at',
-        'two_factor_recovery_codes',
-        'two_factor_email_enabled',
-        'date_derniere_connexion',
-        'date_expiration_mdp',
-        'compte_verrouille',
-        'tentatives_echec',
-        'statut',
-        'photo_profil',
-        'preferences',
-        'email_verified_at',
-        'remember_token'
+        'matricule', 'nom_complet', 'email', 'telephone', 'role_id', 'succursale_id',
+        'nom_utilisateur', 'password_hash', 'salt', 'two_factor_authentification',
+        'two_factor_email_enabled', 'date_derniere_connexion', 'date_expiration_mdp',
+        'compte_verrouille', 'tentatives_echec', 'statut', 'photo_profil',
+        'preferences', 'email_verified_at',
     ];
 
-    protected $hidden = [
-        'password_hash',
-        'salt',
-        'two_factor_secret',
-        'two_factor_recovery_codes',
-        'remember_token',
-    ];
+    protected $hidden = self::SENSIBLES;
 
     protected $casts = [
-        // 'matricule' => 'encrypted',
+        'two_factor_secret' => 'encrypted',
         'two_factor_authentification' => 'boolean',
         'two_factor_email_enabled' => 'boolean',
         'compte_verrouille' => 'boolean',
@@ -69,6 +54,7 @@ class Utilisateur extends Authenticatable
         'date_expiration_mdp' => 'date',
         'email_verified_at' => 'datetime',
         'two_factor_confirmed_at' => 'datetime',
+        'verrouille_jusqua' => 'datetime',
         'preferences' => 'array',
         'tentatives_echec' => 'integer',
         'created_at' => 'datetime',
@@ -88,92 +74,51 @@ class Utilisateur extends Authenticatable
     {
         parent::boot();
 
-        static::creating(function ($utilisateur) {
-            if (empty($utilisateur->matricule)) {
-                $utilisateur->matricule = static::genererMatricule();
-            }
+        static::creating(function ($u) {
+            $u->matricule = $u->matricule ?: static::genererMatricule();
+            $u->date_expiration_mdp = $u->date_expiration_mdp ?: now()->addDays(90);
+            $u->salt = $u->salt ?: bin2hex(random_bytes(16));
+        });
 
-            if (empty($utilisateur->date_expiration_mdp)) {
-                $utilisateur->date_expiration_mdp = now()->addDays(90);
-            }
+        static::created(function ($u) {
+            $u->logAudit('CREATION', null, Arr::except($u->getAttributes(), self::SENSIBLES));
 
-            if (empty($utilisateur->salt)) {
-                $utilisateur->salt = bin2hex(random_bytes(16));
+            if ($u->succursale_id) {
+                Succursale::where('id', $u->succursale_id)->increment('nombre_employes');
             }
         });
 
-        static::created(function ($utilisateur) {
-            $utilisateur->logAudit('CREATION', null, $utilisateur->toArray());
-            
-            if ($utilisateur->succursale_id) {
-                Succursale::where('id', $utilisateur->succursale_id)
-                    ->increment('nombre_employes');
-                
-                Log::info('Nombre d\'employés incrémenté', [
-                    'succursale_id' => $utilisateur->succursale_id,
-                    'utilisateur_id' => $utilisateur->id,
-                    'action' => 'CREATION'
-                ]);
-            }
-        });
-
-        static::updated(function ($utilisateur) {
-            $changes = $utilisateur->getChanges();
+        static::updated(function ($u) {
+            $changes = Arr::except($u->getChanges(), self::SENSIBLES);
             $original = [];
             foreach (array_keys($changes) as $key) {
-                $original[$key] = $utilisateur->getOriginal($key);
+                $original[$key] = $u->getOriginal($key);
             }
-            $utilisateur->logAudit('MODIFICATION', $original, $changes);
+            $u->logAudit('MODIFICATION', $original, $changes);
 
-            if ($utilisateur->isDirty('succursale_id')) {
-                $oldSuccursaleId = $utilisateur->getOriginal('succursale_id');
-                $newSuccursaleId = $utilisateur->succursale_id;
-                
-                if ($oldSuccursaleId) {
-                    Succursale::where('id', $oldSuccursaleId)->decrement('nombre_employes');
-                    Log::info('Nombre d\'employés décrémenté (ancienne succursale)', [
-                        'succursale_id' => $oldSuccursaleId,
-                        'utilisateur_id' => $utilisateur->id
-                    ]);
+            if ($u->wasChanged('succursale_id')) {
+                if ($ancienne = $u->getOriginal('succursale_id')) {
+                    Succursale::where('id', $ancienne)->decrement('nombre_employes');
                 }
-                
-                if ($newSuccursaleId) {
-                    Succursale::where('id', $newSuccursaleId)->increment('nombre_employes');
-                    Log::info('Nombre d\'employés incrémenté (nouvelle succursale)', [
-                        'succursale_id' => $newSuccursaleId,
-                        'utilisateur_id' => $utilisateur->id
-                    ]);
+                if ($u->succursale_id) {
+                    Succursale::where('id', $u->succursale_id)->increment('nombre_employes');
                 }
             }
         });
 
-        static::deleted(function ($utilisateur) {
-            $utilisateur->logAudit('SUPPRESSION', $utilisateur->toArray(), null);
-            
-            if ($utilisateur->succursale_id) {
-                Succursale::where('id', $utilisateur->succursale_id)
-                    ->decrement('nombre_employes');
-                
-                Log::info('Nombre d\'employés décrémenté', [
-                    'succursale_id' => $utilisateur->succursale_id,
-                    'utilisateur_id' => $utilisateur->id,
-                    'action' => 'SUPPRESSION'
-                ]);
+        static::deleted(function ($u) {
+            $u->logAudit('SUPPRESSION', Arr::except($u->getAttributes(), self::SENSIBLES), null);
+            $u->revokeAllTokens();
+
+            if ($u->succursale_id) {
+                Succursale::where('id', $u->succursale_id)->decrement('nombre_employes');
             }
         });
     }
 
-    // ============================================================
-    // MÉTHODES DE BASE
-    // ============================================================
-
     public static function genererMatricule(): string
     {
-        $prefix = 'EMP';
-        $timestamp = now()->format('ymdHis'); 
-        $random = str_pad(random_int(0, 9999), 4, '0', STR_PAD_LEFT);
-        
-        return "{$prefix}{$timestamp}{$random}";
+        return 'EMP' . now()->format('ymdHis') . str_pad(random_int(0, 9999), 4, '0', STR_PAD_LEFT);
     }
 
     public function getAuthPassword()
@@ -181,194 +126,57 @@ class Utilisateur extends Authenticatable
         return $this->password_hash;
     }
 
-    // ============================================================
+    public function getAuthPasswordName()
+    {
+        return 'password_hash';
+    }
+
     // RELATIONS
-    // ============================================================
+    public function role() { return $this->belongsTo(Role::class, 'role_id'); }
+    public function succursale() { return $this->belongsTo(Succursale::class, 'succursale_id'); }
+    public function audits() { return $this->hasMany(AuditSysteme::class, 'id_utilisateur'); }
+    public function caisses() { return $this->hasMany(Caisses::class, 'caissier_attribue', 'id'); }
+    public function ecrituresComptables() { return $this->hasMany(EcrituresComptable::class, 'id_utilisateur', 'id'); }
+    public function notificationsComptables() { return $this->hasMany(NotificationComptable::class, 'utilisateur_id'); }
+    public function notificationsNonLues() { return $this->notificationsComptables()->unread(); }
+    public function systemLogs() { return $this->hasMany(SysLogComptable::class, 'utilisateur_id'); }
+    public function budgets() { return $this->hasMany(Budget::class, 'utilisateur_id'); }
+    public function periodesComptables() { return $this->hasMany(PeriodesComptable::class, 'utilisateur_id'); }
+    public function previsionsBudgetaires() { return $this->hasMany(PrevisionBudgetaire::class, 'utilisateur_id'); }
+    public function validations() { return $this->hasMany(ValidationPrevision::class, 'validateur_id'); }
+    public function ecrituresValidees() { return $this->hasMany(EcrituresComptable::class, 'valide_par'); }
+    public function rapprochementsBancaires() { return $this->hasMany(RapprochementBancaire::class, 'utilisateur_id'); }
+    public function immobilisations() { return $this->hasMany(Immobilisation::class, 'utilisateur_id'); }
+    public function declarationsTva() { return $this->hasMany(DeclarationTva::class, 'utilisateur_id'); }
+    public function bilans() { return $this->hasMany(Bilan::class, 'utilisateur_id'); }
+    public function sessions() { return $this->hasMany(SessionUtilisateur::class, 'utilisateur_id'); }
+    public function agentDsa() { return $this->hasOne(AgentDsa::class, 'utilisateur_id'); }
 
-    public function role()
-    {
-        return $this->belongsTo(Role::class, 'role_id');
-    }
-
-    public function succursale()
-    {
-        return $this->belongsTo(Succursale::class, 'succursale_id');
-    }
-
-    public function audits()
-    {
-        return $this->hasMany(AuditSysteme::class, 'id_utilisateur');
-    }
-
-    public function caisses()
-    {
-        return $this->hasMany(Caisses::class, 'caissier_attribue', 'id');
-    }
-    
-    public function ecrituresComptables()
-    {
-        return $this->hasMany(
-            EcrituresComptable::class,
-            'id_utilisateur',
-            'id'
-        );
-    }
-
-    // 🆕 NOUVELLES RELATIONS AJOUTÉES
-    // ============================================================
-
-    /**
-     * Notifications comptables de l'utilisateur
-     */
-    public function notificationsComptables()
-    {
-        return $this->hasMany(NotificationComptable::class, 'utilisateur_id');
-    }
-
-    /**
-     * Notifications comptables non lues
-     */
-    public function notificationsNonLues()
-    {
-        return $this->notificationsComptables()->unread();
-    }
-
-    /**
-     * Logs système de l'utilisateur
-     */
-    public function systemLogs()
-    {
-        return $this->hasMany(SysLogComptable::class, 'utilisateur_id');
-    }
-
-    /**
-     * Budgets créés par l'utilisateur
-     */
-    public function budgets()
-    {
-        return $this->hasMany(Budget::class, 'utilisateur_id');
-    }
-
-    /**
-     * Périodes comptables gérées par l'utilisateur
-     */
-    public function periodesComptables()
-    {
-        return $this->hasMany(PeriodesComptable::class, 'utilisateur_id');
-    }
-
-    /**
-     * Prévisions budgétaires créées par l'utilisateur
-     */
-    public function previsionsBudgetaires()
-    {
-        return $this->hasMany(PrevisionBudgetaire::class, 'utilisateur_id');
-    }
-
-    /**
-     * Validations effectuées par l'utilisateur
-     */
-    public function validations()
-    {
-        return $this->hasMany(ValidationPrevision::class, 'validateur_id');
-    }
-
-    /**
-     * Écritures validées par l'utilisateur
-     */
-    public function ecrituresValidees()
-    {
-        return $this->hasMany(EcrituresComptable::class, 'valide_par');
-    }
-
-    /**
-     * Rapprochements bancaires effectués par l'utilisateur
-     */
-    public function rapprochementsBancaires()
-    {
-        return $this->hasMany(RapprochementBancaire::class, 'utilisateur_id');
-    }
-
-    /**
-     * Immobilisations gérées par l'utilisateur
-     */
-    public function immobilisations()
-    {
-        return $this->hasMany(Immobilisation::class, 'utilisateur_id');
-    }
-
-    /**
-     * Déclarations TVA effectuées par l'utilisateur
-     */
-    public function declarationsTva()
-    {
-        return $this->hasMany(DeclarationTva::class, 'utilisateur_id');
-    }
-
-    /**
-     * Bilans créés par l'utilisateur
-     */
-    public function bilans()
-    {
-        return $this->hasMany(Bilan::class, 'utilisateur_id');
-    }
-
-    /**
-     * Sessions actives de l'utilisateur
-     */
-    public function sessions()
-    {
-        return $this->hasMany(SessionUtilisateur::class, 'utilisateur_id');
-    }
-
-    /**
-     * Agent DSA lié à l'utilisateur
-     */
-    public function agentDsa()
-    {
-        return $this->hasOne(AgentDsa::class, 'utilisateur_id');
-    }
-
-    // ============================================================
     // ATTRIBUTS
-    // ============================================================
-
     public function getInitialesAttribute(): string
     {
-        $words = explode(' ', $this->nom_complet);
         $initiales = '';
-        foreach ($words as $word) {
-            if (!empty($word)) {
-                $initiales .= strtoupper(substr($word, 0, 1));
+        foreach (explode(' ', (string) $this->nom_complet) as $mot) {
+            if ($mot !== '') {
+                $initiales .= mb_strtoupper(mb_substr($mot, 0, 1));
             }
         }
-        return substr($initiales, 0, 2);
+
+        return mb_substr($initiales, 0, 2);
     }
-    
-    public static function getUtilisateursByIds(array $ids){
-        // 1. Aplatit les tableaux imbriqués (ex: [[1], [2]] devient)
-        // // 2. Supprime les valeurs nulles, vides ou non numériques
-        // // 3. Force la conversion en entiers (integer)
-        $cleanIds = collect($ids)
-        ->flatten()
-        ->filter(function ($value) {
-            return is_numeric($value);
-        })
-        ->map(function ($value) 
-        {return (int) $value;
-        })
-        ->unique()
-        ->toArray();
-        // Si le tableau est vide après nettoyage, on retourne une collection vide
-        // Cela évite d'exécuter une requête SQL inutile
-        if (empty($cleanIds)) {
-            return collect();}
-            
-        // Récupère uniquement les colonnes nécessaires pour les IDs nettoyés
-            return self::whereIn('id', $cleanIds)
-                ->select('id', 'nom_complet', 'nom_utilisateur', 'matricule')
-                ->get()
-                ->keyBy('id'); // Facilite la recherche par ID plus tard
+
+    public static function getUtilisateursByIds(array $ids)
+    {
+        $ids = collect($ids)->flatten()->filter(fn ($v) => is_numeric($v))
+            ->map(fn ($v) => (int) $v)->unique()->toArray();
+
+        if (empty($ids)) {
+            return collect();
+        }
+
+        return self::whereIn('id', $ids)
+            ->select('id', 'nom_complet', 'nom_utilisateur', 'matricule')
+            ->get()->keyBy('id');
     }
 
     public function getEstActifAttribute(): bool
@@ -386,17 +194,12 @@ class Utilisateur extends Authenticatable
         return $this->date_derniere_connexion;
     }
 
-    /**
-     *  CORRECTION : Vérifie si la relation est chargée pour éviter le lazy loading
-     */
     public function getPermissionsListeAttribute()
     {
-        // Si la relation n'est pas chargée, on renvoie une collection vide.
-        // Cela évite que Laravel tente de faire une requête SQL en mode "Lazy Loading interdit".
         if (!$this->relationLoaded('role')) {
             return collect();
         }
-        
+
         return $this->role ? $this->role->permissions->pluck('permission_code') : collect();
     }
 
@@ -406,114 +209,25 @@ class Utilisateur extends Authenticatable
             return null;
         }
 
-        $google2fa = new Google2FA();
-
-        return $google2fa->getQRCodeUrl(
-            config('app.name'),
-            $this->email,
-            $this->two_factor_secret
-        );
+        return (new Google2FA())->getQRCodeUrl(config('app.name'), $this->email, $this->two_factor_secret);
     }
 
-    // 🆕 NOUVEAUX ATTRIBUTS AJOUTÉS
-    // ============================================================
+    public function getNombreNotificationsNonLuesAttribute() { return $this->notificationsNonLues()->count(); }
+    public function getHasNotificationsNonLuesAttribute() { return $this->notificationsNonLues()->exists(); }
+    public function getDernieresNotificationsAttribute() { return $this->notificationsComptables()->orderBy('created_at', 'desc')->limit(5)->get(); }
+    public function getNombreEcrituresAttribute() { return $this->ecrituresComptables()->count(); }
+    public function getNombreEcrituresEnAttenteAttribute() { return $this->ecrituresComptables()->count(); }
+    public function getNiveauAccesAttribute(): int { return $this->role?->niveau_acces ?? 0; }
 
-    /**
-     * Nombre de notifications non lues
-     */
-    public function getNombreNotificationsNonLuesAttribute()
-    {
-        return $this->notificationsNonLues()->count();
-    }
-
-    /**
-     * Vérifier si l'utilisateur a des notifications non lues
-     */
-    public function getHasNotificationsNonLuesAttribute()
-    {
-        return $this->notificationsNonLues()->exists();
-    }
-
-    /**
-     * Dernières notifications (5 plus récentes)
-     */
-    public function getDernieresNotificationsAttribute()
-    {
-        return $this->notificationsComptables()
-            ->orderBy('created_at', 'desc')
-            ->limit(5)
-            ->get();
-    }
-
-    /**
-     * Nombre total d'écritures créées
-     */
-    public function getNombreEcrituresAttribute()
-    {
-        return $this->ecrituresComptables()->count();
-    }
-
-    /**
-     * Nombre d'écritures en attente de validation
-     */
-    public function getNombreEcrituresEnAttenteAttribute()
-    {
-        return $this->ecrituresComptables()->count();
-    }
-    
-    // ============================================================
     // SCOPES
-    // ============================================================
+    public function scopeActifs($query) { return $query->where('statut', 'ACTIF')->where('compte_verrouille', false); }
+    public function scopeParSuccursale($query, $id) { return $query->where('succursale_id', $id); }
+    public function scopeParRole($query, $id) { return $query->where('role_id', $id); }
+    public function scopeAvecNotificationsNonLues($query) { return $query->whereHas('notificationsComptables', fn ($q) => $q->whereNull('read_at')); }
+    public function scopeEnLigne($query) { return $query->where('date_derniere_connexion', '>=', now()->subMinutes(5)); }
+    public function scopeCompteExpire($query) { return $query->where('date_expiration_mdp', '<', now()); }
 
-    public function scopeActifs($query)
-    {
-        return $query->where('statut', 'ACTIF')
-            ->where('compte_verrouille', false);
-    }
-
-    public function scopeParSuccursale($query, $succursaleId)
-    {
-        return $query->where('succursale_id', $succursaleId);
-    }
-
-    public function scopeParRole($query, $roleId)
-    {
-        return $query->where('role_id', $roleId);
-    }
-
-    // 🆕 NOUVEAUX SCOPES AJOUTÉS
-    // ============================================================
-
-    /**
-     * Utilisateurs avec notifications non lues
-     */
-    public function scopeAvecNotificationsNonLues($query)
-    {
-        return $query->whereHas('notificationsComptables', function ($q) {
-            $q->whereNull('read_at');
-        });
-    }
-
-    /**
-     * Utilisateurs en ligne
-     */
-    public function scopeEnLigne($query)
-    {
-        return $query->where('date_derniere_connexion', '>=', now()->subMinutes(5));
-    }
-
-    /**
-     * Utilisateurs avec compte expiré
-     */
-    public function scopeCompteExpire($query)
-    {
-        return $query->where('date_expiration_mdp', '<', now());
-    }
-
-    // ============================================================
-    // MÉTHODES D'AUTHENTIFICATION
-    // ============================================================
-
+    // AUTHENTIFICATION
     public function verifierMotDePasse($password): bool
     {
         return Hash::check($password, $this->password_hash);
@@ -524,93 +238,102 @@ class Utilisateur extends Authenticatable
         $this->password_hash = Hash::make($password);
         $this->date_expiration_mdp = now()->addDays(90);
         $this->tentatives_echec = 0;
+        $this->verrouille_jusqua = null;
+        $this->remember_token = Str::random(60);
         $this->save();
 
         $this->logAudit('CHANGEMENT_MDP', null, ['date_expiration' => $this->date_expiration_mdp]);
     }
 
+    public function estTemporairementBloque(): bool
+    {
+        return $this->verrouille_jusqua !== null && $this->verrouille_jusqua->isFuture();
+    }
+
     public function incrementerTentatives(): self
     {
         $this->increment('tentatives_echec');
+        $max = (int) config('auth.max_login_attempts', 5);
 
-        if ($this->tentatives_echec >= config('auth.max_login_attempts', 5)) {
-            $this->compte_verrouille = true;
+        if ($this->tentatives_echec % $max === 0) {
+            $minutes = min(15 * (2 ** min(intdiv($this->tentatives_echec, $max) - 1, 7)), 1440);
+            $this->verrouille_jusqua = now()->addMinutes($minutes);
             $this->save();
 
-            $this->logAudit('COMPTE_VERROUILLE', null, [
-                'raison' => 'Trop de tentatives échouées',
-                'tentatives' => $this->tentatives_echec
-            ]);
+            $this->logAudit('COMPTE_VERROUILLE', null, ['minutes' => $minutes]);
         }
 
         return $this;
     }
 
+    // Ne lève jamais un blocage posé par un administrateur.
     public function resetTentatives(): self
     {
         $this->tentatives_echec = 0;
-        $this->compte_verrouille = false;
+        $this->verrouille_jusqua = null;
         $this->save();
 
         return $this;
     }
 
+    // À réserver au déblocage par un administrateur.
+    public function deverrouiller(): self
+    {
+        $this->compte_verrouille = false;
+
+        return $this->resetTentatives();
+    }
+
     public function enregistrerConnexion($request): void
     {
         $this->date_derniere_connexion = now();
-        $this->tentatives_echec = 0;
         $this->save();
 
-        $this->logAudit('CONNEXION', null, [
-            'ip' => $request->ip(),
-            'user_agent' => $request->userAgent()
-        ]);
-
+        $this->logAudit('CONNEXION', null, ['ip' => $request->ip(), 'user_agent' => $request->userAgent()]);
         Cache::put('user-is-online-' . $this->id, true, now()->addMinutes(5));
     }
 
     public function deconnecter($request): void
     {
-        $this->logAudit('DECONNEXION', null, [
-            'ip' => $request->ip()
-        ]);
-
+        $this->logAudit('DECONNEXION', null, ['ip' => $request->ip()]);
         Cache::forget('user-is-online-' . $this->id);
     }
 
     public function deconnecterToutesSessions($exceptCurrent = true): void
     {
-        $this->logAudit('DECONNEXION_TOTALE', null, [
-            'except_current' => $exceptCurrent
-        ]);
+        if (config('session.driver') === 'database') {
+            DB::connection(config('session.connection'))
+                ->table(config('session.table', 'sessions'))
+                ->where('user_id', $this->id)
+                ->when($exceptCurrent && request()->hasSession(),
+                    fn ($q) => $q->where('id', '!=', request()->session()->getId()))
+                ->delete();
+        }
 
+        $this->logAudit('DECONNEXION_TOTALE', null, ['except_current' => $exceptCurrent]);
         Cache::forget('user-is-online-' . $this->id);
     }
 
     public function revokeCurrentToken()
     {
         $token = $this->currentAccessToken();
-        if ($token) {
-            return $this->tokens()->where('id', $token->id)->delete();
-        }
-        return false;
+
+        return $token ? $this->tokens()->where('id', $token->id)->delete() : false;
     }
 
     public function revokeAllTokens()
     {
+        RefreshToken::where('utilisateur_id', $this->id)->update(['revoked_at' => now()]);
+
         return $this->tokens()->delete();
     }
 
-    // ============================================================
-    // 2FA - GOOGLE AUTHENTICATOR
-    // ============================================================
-
+    // 2FA - TOTP
     public function activer2FA($secret): void
     {
         $this->two_factor_secret = $secret;
         $this->two_factor_authentification = false;
         $this->save();
-
         $this->logAudit('2FA_ACTIVEE', null, null);
     }
 
@@ -619,7 +342,6 @@ class Utilisateur extends Authenticatable
         $this->two_factor_authentification = true;
         $this->two_factor_confirmed_at = now();
         $this->save();
-
         $this->logAudit('2FA_CONFIRMEE', null, null);
     }
 
@@ -630,19 +352,14 @@ class Utilisateur extends Authenticatable
         $this->two_factor_confirmed_at = null;
         $this->two_factor_recovery_codes = null;
         $this->save();
-
         $this->logAudit('2FA_DESACTIVEE', null, null);
     }
 
     public function verifier2FA($code): bool
     {
-        if (!$this->two_factor_secret) {
-            return false;
-        }
-
-        $google2fa = new Google2FA();
-
-        return $google2fa->verifyKey($this->two_factor_secret, $code);
+        return $this->two_factor_secret
+            ? (bool) (new Google2FA())->verifyKey($this->two_factor_secret, $code)
+            : false;
     }
 
     public function verifier2FAActive($code): bool
@@ -651,19 +368,19 @@ class Utilisateur extends Authenticatable
             return true;
         }
 
-        $google2fa = new Google2FA();
-
-        return $google2fa->verifyKey($this->two_factor_secret, $code);
+        return $this->verifier2FA($code);
     }
 
     public function genererCodesRecuperation(): array
     {
         $codes = [];
         for ($i = 0; $i < 8; $i++) {
-            $codes[] = strtoupper(\Illuminate\Support\Str::random(10));
+            $codes[] = strtoupper(Str::random(10));
         }
 
-        $this->two_factor_recovery_codes = json_encode($codes);
+        $this->two_factor_recovery_codes = json_encode(
+            array_map(fn ($c) => hash('sha256', $c), $codes)
+        );
         $this->save();
 
         return $codes;
@@ -671,250 +388,89 @@ class Utilisateur extends Authenticatable
 
     public function verifierCodeRecuperation($code): bool
     {
-        if (!$this->two_factor_recovery_codes) {
+        $codes = json_decode((string) $this->two_factor_recovery_codes, true) ?: [];
+        $key = array_search(hash('sha256', strtoupper($code)), $codes, true);
+
+        if ($key === false) {
             return false;
         }
 
-        $codes = json_decode($this->two_factor_recovery_codes, true);
-        $key = array_search($code, $codes);
+        unset($codes[$key]);
+        $this->two_factor_recovery_codes = json_encode(array_values($codes));
+        $this->save();
 
-        if ($key !== false) {
-            unset($codes[$key]);
-            $this->two_factor_recovery_codes = json_encode(array_values($codes));
-            $this->save();
-
-            return true;
-        }
-
-        return false;
+        return true;
     }
 
-    // ============================================================
-    // 2FA - EMAIL (VERSION CACHE)
-    // ============================================================
-
+    // 2FA - EMAIL
     public function activer2FAEmail(): void
     {
         $this->two_factor_email_enabled = true;
         $this->save();
-
         $this->logAudit('2FA_EMAIL_ACTIVEE', null, null);
     }
 
     public function desactiver2FAEmail(): void
     {
         $this->two_factor_email_enabled = false;
-        // Nettoyer le cache
         Cache::forget('2fa_email_' . $this->id);
         $this->save();
-
         $this->logAudit('2FA_EMAIL_DESACTIVEE', null, null);
     }
 
     public function genererEtEnvoyerCode2FAEmail()
     {
-        // Générer un code à 6 chiffres
-        $code = sprintf("%06d", random_int(0, 999999));
-        
-        // Stocker dans le cache avec expiration de 10 minutes
+        $code = sprintf('%06d', random_int(0, 999999));
+
         Cache::put('2fa_email_' . $this->id, [
             'code' => Hash::make($code),
-            'expires_at' => now()->addMinutes(10)
+            'expires_at' => now()->addMinutes(10),
         ], now()->addMinutes(10));
-        
-        // Envoi en arrière-plan (ne bloque pas)
+
         dispatch(function () use ($code) {
             try {
                 Mail::to($this->email)->send(new TwoFactorCodeMail($code, $this));
-                
-                Log::info('Email 2FA envoyé avec succès', [
-                    'user_id' => $this->id,
-                    'email' => $this->email
-                ]);
             } catch (\Exception $e) {
-                Log::error('Erreur envoi email 2FA', [
-                    'user_id' => $this->id,
-                    'error' => $e->getMessage()
-                ]);
+                Log::error('Erreur envoi email 2FA', ['user_id' => $this->id, 'error' => $e->getMessage()]);
             }
         })->afterResponse();
-        
+
         return true;
     }
 
     public function verifierCode2FAEmail($code): bool
     {
         $cached = Cache::get('2fa_email_' . $this->id);
-        
-        if (!$cached) {
-            Log::warning('Code 2FA non trouvé dans le cache', [
-                'user_id' => $this->id
-            ]);
+
+        if (!$cached || now()->gt($cached['expires_at']) || !Hash::check($code, $cached['code'])) {
+            Log::warning('Code 2FA refusé', ['user_id' => $this->id]);
+
             return false;
         }
-        
-        // Vérifier si le code a expiré
-        if (now()->gt($cached['expires_at'])) {
-            Cache::forget('2fa_email_' . $this->id);
-            Log::warning('Code 2FA expiré', [
-                'user_id' => $this->id,
-                'expires_at' => $cached['expires_at']
-            ]);
-            return false;
-        }
-        
-        // Vérifier le code
-        if (Hash::check($code, $cached['code'])) {
-            // Effacer le cache après utilisation
-            Cache::forget('2fa_email_' . $this->id);
-            
-            Log::info('Code 2FA vérifié avec succès', [
-                'user_id' => $this->id
-            ]);
-            
-            return true;
-        }
-        
-        Log::warning('Code 2FA invalide', [
-            'user_id' => $this->id,
-            'code_soumis' => $code
-        ]);
-        
-        return false;
-    }
 
-    // ============================================================
-    // MÉTHODES HELPER POUR LES RÔLES
-    // ============================================================
-
-    public function isSuperAdmin(): bool
-    {
-        return $this->role && $this->role->code === 'SUPER_ADMIN';
-    }
-
-    public function isAuditeur(): bool
-    {
-        return $this->role && $this->role->code === 'AUDITEUR';
-    }
-
-    public function isComptableHolding(): bool
-    {
-        return $this->role && $this->role->code === 'COMPTABLE_HOLDING';
-    }
-
-    public function isChefAgence(): bool
-    {
-        return $this->role && $this->role->code === 'CHEF_AGENCE';
-    }
-
-    public function isCaissier(): bool
-    {
-        return $this->role && $this->role->code === 'CAISSIER';
-    }
-
-    public function isChefOperation(): bool
-    {
-        return $this->role && $this->role->code === 'CHEF_OPERATIONS';
-    }
-
-    public function hasRole($roleCode): bool
-    {
-        if (is_array($roleCode)) {
-            return $this->role && in_array($this->role->code, $roleCode);
-        }
-        
-        return $this->role && $this->role->code === $roleCode;
-    }
-
-    public function getNiveauAccesAttribute(): int
-    {
-        return $this->role?->niveau_acces ?? 0;
-    }
-
-    public function hasMinimumLevel(int $requiredLevel): bool
-    {
-        return $this->niveau_acces >= $requiredLevel;
-    }
-
-    // ============================================================
-    // MÉTHODES DE PERMISSIONS
-    // ============================================================
-
-    public function hasPermission($permission): bool
-    {
-        return $this->role && $this->role->hasPermission($permission);
-    }
-
-    public function hasAnyPermission($permissions): bool
-    {
-        foreach ($permissions as $permission) {
-            if ($this->hasPermission($permission)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    public function hasAllPermissions($permissions): bool
-    {
-        foreach ($permissions as $permission) {
-            if (!$this->hasPermission($permission)) {
-                return false;
-            }
-        }
+        Cache::forget('2fa_email_' . $this->id);
 
         return true;
     }
 
+    // RÔLES
+    public function isSuperAdmin(): bool { return $this->role?->code === 'SUPER_ADMIN'; }
+    public function isAuditeur(): bool { return $this->role?->code === 'AUDITEUR'; }
+    public function isComptableHolding(): bool { return $this->role?->code === 'COMPTABLE_HOLDING'; }
+    public function isChefAgence(): bool { return $this->role?->code === 'CHEF_AGENCE'; }
+    public function isCaissier(): bool { return $this->role?->code === 'CAISSIER'; }
+    public function isChefOperation(): bool { return $this->role?->code === 'CHEF_OPERATIONS'; }
+
     public function peutAccederSuccursale($succursaleId): bool
     {
-        return $this->hasPermission('view-all-succursales') ||
-            $this->succursale_id == $succursaleId;
+        return $this->canAccessSuccursale($succursaleId);
     }
 
-    // 🆕 NOUVELLES MÉTHODES DE NOTIFICATIONS
-    // ============================================================
-
-    /**
-     * Marquer toutes les notifications comme lues
-     */
-    public function marquerToutesNotificationsLues()
-    {
-        return $this->notificationsComptables()
-            ->unread()
-            ->update(['read_at' => now()]);
-    }
-
-    /**
-     * Supprimer les notifications lues depuis plus de 5 jours
-     */
-    public function nettoyerVieillesNotifications()
-    {
-        return $this->notificationsComptables()
-            ->shouldDelete()
-            ->delete();
-    }
-
-    /**
-     * Créer une notification pour cet utilisateur
-     */
-    public function creerNotification($data)
-    {
-        return $this->notificationsComptables()->create($data);
-    }
-
-    /**
-     * Envoyer une notification temps réel
-     */
-    public function envoyerNotificationTempsReel($notification)
-    {
-        broadcast(new \App\Events\NotificationComptableEvent($notification, $this->id));
-    }
-
-    // ============================================================
-    // TO ARRAY
-    // ============================================================
+    // NOTIFICATIONS
+    public function marquerToutesNotificationsLues() { return $this->notificationsComptables()->unread()->update(['read_at' => now()]); }
+    public function nettoyerVieillesNotifications() { return $this->notificationsComptables()->shouldDelete()->delete(); }
+    public function creerNotification($data) { return $this->notificationsComptables()->create($data); }
+    public function envoyerNotificationTempsReel($notification) { broadcast(new \App\Events\NotificationComptableEvent($notification, $this->id)); }
 
     public function toArray()
     {
@@ -924,33 +480,19 @@ class Utilisateur extends Authenticatable
         $array['est_en_ligne'] = $this->est_en_ligne;
         $array['derniere_activite'] = $this->derniere_activite;
         $array['permissions'] = $this->permissions_liste;
-        $array['qr_code_2fa'] = $this->qr_code_2fa;
-        $array['two_factor_email_enabled'] = $this->two_factor_email_enabled;
-        $array['two_factor_authentification'] = $this->two_factor_authentification;
-        
-        // 🆕 Nouvelles propriétés ajoutées
         $array['nombre_notifications_non_lues'] = $this->nombre_notifications_non_lues;
         $array['nombre_ecritures_en_attente'] = $this->nombre_ecritures_en_attente;
 
         return $array;
     }
-    
-   // RAPHAEL MODIFICATION
-   
+
     public static function extrairePrenom(string $nomComplet): string
     {
-        // Retourne tout ce qui précède le premier espace
         return Str::before($nomComplet, ' ');
     }
-    
+
     public static function extraireServiceCoffre(string $nomCoffre): string
     {
-        // Recupère tout ce qui suit le premier espace
-        $nom = Str::after($nomCoffre, ' ');
-
-        // Appelle la fonction extrairePrenom pour obtenir le prénom
-        $service = self::extrairePrenom($nom);
-
-        return $service;
+        return self::extrairePrenom(Str::after($nomCoffre, ' '));
     }
 }

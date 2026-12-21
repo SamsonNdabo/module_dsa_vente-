@@ -414,7 +414,7 @@ class EpargneService
             }
 
             if ($f > 0) {
-                $cp = app(\App\Services\CommissionPartenaireService::class)
+                $cp = app(\App\Services\CommissionDsa\CommissionPartenaireService::class)
                     ->creerPourTransaction($tx, $f, $reglePartenaire);
             }
 

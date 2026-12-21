@@ -3,739 +3,149 @@
 namespace App\Http\Controllers\Auth;
 
 use App\Http\Controllers\Controller;
+use App\Models\RefreshToken;
 use App\Models\Utilisateur;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Validation\ValidationException;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rules\Password;
 use Laravel\Sanctum\PersonalAccessToken;
 
 class AuthController extends Controller
 {
-    /*
-    |--------------------------------------------------------------------------
-    | AUTHENTIFICATION WEB
-    |--------------------------------------------------------------------------
-    | React Web : Session Laravel + Cookies
-    | Aucun Bearer Token n'est généré.
-    */
+    private const ECHEC_LOGIN = 'Identifiants incorrects ou compte temporairement bloqué';
 
     public function login(Request $request)
     {
-        $request->validate([
-            'nom_utilisateur' => 'required|string',
-            'mot_de_passe' => 'required|string',
-            'two_factor_code' => 'nullable|string|size:6',
-            'request_email_code' => 'nullable|boolean',
-            'remember' => 'nullable|boolean',
-        ]);
-
-        $user = $this->findUser($request->nom_utilisateur);
-
-        if (!$user || !Hash::check(
-            $request->mot_de_passe,
-            $user->password_hash
-        )) {
-            $this->incrementFailedAttempts($user);
-
-            return $this->reponseErreur(
-                'Identifiants incorrects',
-                401
-            );
-        }
-
-        $accountError = $this->checkAccountStatus($user);
-
-        if ($accountError) {
-            return $accountError;
-        }
-
-        // Vérification 2FA AVANT toute authentification.
-        if ($user->two_factor_email_enabled) {
-
-            if ($request->boolean('request_email_code')) {
-
-                $sent = $user->genererEtEnvoyerCode2FAEmail();
-
-                if (!$sent) {
-                    return $this->reponseErreur(
-                        'Erreur lors de l\'envoi du code',
-                        500
-                    );
-                }
-
-                return $this->twoFactorRequired($user);
-            }
-
-            if (!$request->filled('two_factor_code')) {
-                return $this->twoFactorRequired($user);
-            }
-
-            if (!$user->verifierCode2FAEmail(
-                $request->two_factor_code
-            )) {
-                return $this->reponseErreur(
-                    'Code de vérification invalide ou expiré',
-                    401
-                );
-            }
-        }
-
-        return $this->completeWebLogin($user, $request);
+        return $this->authentifier($request, 'web');
     }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | AUTHENTIFICATION MOBILE
-    |--------------------------------------------------------------------------
-    | Application mobile : Sanctum Bearer Token
-    | Aucune session Laravel n'est nécessaire.
-    */
 
     public function loginMobile(Request $request)
     {
+        return $this->authentifier($request, 'mobile');
+    }
+
+    private function authentifier(Request $request, string $canal)
+    {
         $request->validate([
-            'nom_utilisateur' => 'required|string',
-            'mot_de_passe' => 'required|string',
-            'two_factor_code' => 'nullable|string|size:6',
+            'nom_utilisateur' => 'required|string|max:191',
+            'mot_de_passe' => 'required|string|max:255',
+            'two_factor_code' => 'nullable|string|max:10',
             'request_email_code' => 'nullable|boolean',
+            'remember' => 'nullable|boolean',
         ]);
 
         $user = $this->findUser($request->nom_utilisateur);
 
-        if (!$user || !Hash::check(
-            $request->mot_de_passe,
-            $user->password_hash
-        )) {
-            $this->incrementFailedAttempts($user);
+        // Hash factice : temps de réponse proche si le compte n'existe pas.
+        $hash = $user?->password_hash ?? Cache::rememberForever(
+            'auth_dummy_hash',
+            fn () => Hash::make(Str::random(40))
+        );
+        $motDePasseValide = Hash::check($request->mot_de_passe, $hash);
 
-            return $this->reponseErreur(
-                'Identifiants incorrects',
-                401
-            );
+        if ($user && $user->estTemporairementBloque()) {
+            return $this->reponseErreur(self::ECHEC_LOGIN, 401);
         }
 
-        $accountError = $this->checkAccountStatus($user);
+        if (!$user || !$motDePasseValide) {
+            $user?->incrementerTentatives();
 
-        if ($accountError) {
-            return $accountError;
+            return $this->reponseErreur(self::ECHEC_LOGIN, 401);
         }
 
-        // Le mobile doit également valider la 2FA.
-        if ($user->two_factor_email_enabled) {
+        if ($erreur = $this->checkAccountStatus($user)) {
+            return $erreur;
+        }
 
-            if ($request->boolean('request_email_code')) {
+        $type = $this->typeDeuxFacteurs($user);
 
-                $sent = $user->genererEtEnvoyerCode2FAEmail();
+        if ($type !== null) {
+            $code = $request->input('two_factor_code');
 
-                if (!$sent) {
-                    return $this->reponseErreur(
-                        'Erreur lors de l\'envoi du code',
-                        500
-                    );
+            if ($type === 'email' && $request->boolean('request_email_code')) {
+                if (!$this->envoyerCode($user)) {
+                    return $this->reponseErreur('Trop de codes demandés, patientez', 429);
                 }
 
-                return $this->twoFactorRequired($user);
+                return $this->twoFactorRequired($user, $type, $canal, $request);
             }
 
-            if (!$request->filled('two_factor_code')) {
-                return $this->twoFactorRequired($user);
+            if (!$code) {
+                return $this->twoFactorRequired($user, $type, $canal, $request);
             }
 
-            if (!$user->verifierCode2FAEmail(
-                $request->two_factor_code
-            )) {
-                return $this->reponseErreur(
-                    'Code de vérification invalide ou expiré',
-                    401
-                );
+            if (!$this->verifierSecondFacteur($user, $type, $code)) {
+                return $this->reponseErreur('Code de vérification invalide ou expiré', 401);
             }
         }
 
-        return $this->completeMobileLogin($user, $request);
+        return $canal === 'web'
+            ? $this->completeWebLogin($user, $request, $request->boolean('remember'))
+            : $this->completeMobileLogin($user, $request);
     }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | FINALISATION AUTHENTIFICATION WEB
-    |--------------------------------------------------------------------------
-    */
-
-    private function completeWebLogin(
-        Utilisateur $user,
-        Request $request
-    ) {
-        Auth::guard('web')->login(
-            $user,
-            $request->boolean('remember')
-        );
-
-        // Protection contre la fixation de session.
-        $request->session()->regenerate();
-
-        $this->recordSuccessfulLogin($user, $request);
-
-        $user->load(['succursale', 'role']);
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Connexion réussie',
-            'user' => $this->formatUserResponse($user),
-            'permissions' => $this->getUserPermissions($user),
-        ]);
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | FINALISATION AUTHENTIFICATION MOBILE
-    |--------------------------------------------------------------------------
-    */
-
-    private function completeMobileLogin(
-        Utilisateur $user,
-        Request $request
-    ) {
-        $this->recordSuccessfulLogin($user, $request);
-
-        $user->load(['succursale', 'role']);
-
-        $permissions = $this->getUserPermissions($user);
-
-        // Génération du Bearer Token mobile.
-        $token = $user->createToken(
-            'mobile_auth',
-            $permissions,
-            now()->addHours(8)
-        );
-
-        // Génération d'un refresh token indépendant.
-        $refreshToken = Str::random(80);
-
-        Cache::put(
-            'mobile_refresh_' . hash('sha256', $refreshToken),
-            $user->id,
-            now()->addDays(30)
-        );
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Connexion mobile réussie',
-
-            'access_token' => $token->plainTextToken,
-            'refresh_token' => $refreshToken,
-            'token_type' => 'Bearer',
-            'expires_in' => 28800,
-
-            'user' => $this->formatUserResponse($user),
-            'permissions' => $permissions,
-        ]);
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | VÉRIFICATION 2FA WEB
-    |--------------------------------------------------------------------------
-    */
 
     public function verifyEmail2faCode(Request $request)
     {
-        $request->validate([
-            'email' => 'required|email',
-            'code' => 'required|string|size:6',
-            'remember' => 'nullable|boolean',
-        ]);
-
-        $user = Utilisateur::where(
-            'email',
-            $request->email
-        )->first();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Utilisateur non trouvé',
-                404
-            );
-        }
-
-        $accountError = $this->checkAccountStatus($user);
-
-        if ($accountError) {
-            return $accountError;
-        }
-
-        if (!$user->two_factor_email_enabled) {
-            return $this->reponseErreur(
-                'La vérification par email n\'est pas activée',
-                400
-            );
-        }
-
-        if (!$user->verifierCode2FAEmail($request->code)) {
-
-            Log::warning('Code 2FA Web invalide', [
-                'user_id' => $user->id,
-                'ip' => $request->ip(),
-            ]);
-
-            return $this->reponseErreur(
-                'Code invalide ou expiré',
-                401
-            );
-        }
-
-        return $this->completeWebLogin($user, $request);
+        return $this->verifierChallenge($request, 'web');
     }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | VÉRIFICATION 2FA MOBILE
-    |--------------------------------------------------------------------------
-    */
 
     public function verifyMobileEmail2faCode(Request $request)
     {
-        $request->validate([
-            'email' => 'required|email',
-            'code' => 'required|string|size:6',
-        ]);
-
-        $user = Utilisateur::where(
-            'email',
-            $request->email
-        )->first();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Utilisateur non trouvé',
-                404
-            );
-        }
-
-        $accountError = $this->checkAccountStatus($user);
-
-        if ($accountError) {
-            return $accountError;
-        }
-
-        if (!$user->two_factor_email_enabled) {
-            return $this->reponseErreur(
-                'La vérification par email n\'est pas activée',
-                400
-            );
-        }
-
-        if (!$user->verifierCode2FAEmail($request->code)) {
-
-            Log::warning('Code 2FA Mobile invalide', [
-                'user_id' => $user->id,
-                'ip' => $request->ip(),
-            ]);
-
-            return $this->reponseErreur(
-                'Code invalide ou expiré',
-                401
-            );
-        }
-
-        // Le token est délivré uniquement après validation 2FA.
-        return $this->completeMobileLogin($user, $request);
+        return $this->verifierChallenge($request, 'mobile');
     }
 
-
-    /*
-    |--------------------------------------------------------------------------
-    | DÉCONNEXION
-    |--------------------------------------------------------------------------
-    */
-
-    public function logout(Request $request)
-    {
-        $user = $request->user();
-
-        if ($user) {
-
-            Log::info('Déconnexion', [
-                'user_id' => $user->id,
-                'ip' => $request->ip(),
-            ]);
-
-            $token = $user->currentAccessToken();
-
-            // Suppression uniquement du véritable token Sanctum.
-            if ($token instanceof PersonalAccessToken) {
-
-                $token->delete();
-
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Déconnexion mobile réussie',
-                ]);
-            }
-        }
-
-        // Déconnexion de la session Web.
-        Auth::guard('web')->logout();
-
-        if ($request->hasSession()) {
-            $request->session()->invalidate();
-            $request->session()->regenerateToken();
-        }
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Déconnexion Web réussie',
-        ])->withCookie(cookie()->forget('session_token'))
-          ->withCookie(cookie()->forget('starehe_session'))
-          ->withCookie(cookie()->forget('pos_session'))
-          ->withCookie(cookie()->forget('laravel_session'));
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | UTILISATEUR CONNECTÉ
-    |--------------------------------------------------------------------------
-    */
-
-    public function user(Request $request)
-    {
-        return $this->me($request);
-    }
-
-    public function me(Request $request)
-    {
-        $user = $request->user();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Non authentifié',
-                401
-            );
-        }
-
-        $user->load(['role', 'succursale']);
-
-        return response()->json([
-            'success' => true,
-            'user' => $this->formatUserResponse($user),
-            'permissions' => $this->getUserPermissions($user),
-            'roles' => [$user->role?->code],
-        ]);
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | RENOUVELLEMENT TOKEN MOBILE
-    |--------------------------------------------------------------------------
-    | Cette route doit être publique.
-    | Le refresh token est rotatif et utilisable une seule fois.
-    */
-
-    public function refreshToken(Request $request)
+    private function verifierChallenge(Request $request, string $canal)
     {
         $request->validate([
-            'refresh_token' => 'required|string',
+            'challenge_token' => 'required|string|size:64',
+            'code' => 'required|string|max:10',
         ]);
 
-        $refreshToken = $request->refresh_token;
+        [$user, $challenge] = $this->lireChallenge($request->challenge_token);
 
-        $cacheKey = 'mobile_refresh_' .
-            hash('sha256', $refreshToken);
-
-        $userId = Cache::get($cacheKey);
-
-        if (!$userId) {
-            return $this->reponseErreur(
-                'Refresh token invalide ou expiré',
-                401
-            );
+        if (!$user || $challenge['canal'] !== $canal || $user->estTemporairementBloque()) {
+            return $this->reponseErreur('Session de vérification expirée', 401);
         }
 
-        $user = Utilisateur::find($userId);
-
-        if (!$user) {
-            Cache::forget($cacheKey);
-
-            return $this->reponseErreur(
-                'Utilisateur non trouvé',
-                401
-            );
+        if ($erreur = $this->checkAccountStatus($user)) {
+            return $erreur;
         }
 
-        $accountError = $this->checkAccountStatus($user);
+        if (!$this->verifierSecondFacteur($user, $challenge['type'], $request->code)) {
+            Log::warning('Code 2FA invalide', ['user_id' => $user->id, 'ip' => $request->ip()]);
 
-        if ($accountError) {
-            Cache::forget($cacheKey);
-
-            return $accountError;
+            return $this->reponseErreur('Code invalide ou expiré', 401);
         }
 
-        // Consommation du refresh token précédent.
-        Cache::forget($cacheKey);
+        // Usage unique, même en cas de requêtes simultanées.
+        if (!Cache::pull($this->cleChallenge($request->challenge_token))) {
+            return $this->reponseErreur('Session de vérification expirée', 401);
+        }
 
-        $permissions = $this->getUserPermissions($user);
-
-        // Nouveau token d'accès.
-        $token = $user->createToken(
-            'mobile_auth',
-            $permissions,
-            now()->addHours(8)
-        );
-
-        // Nouveau refresh token.
-        $newRefreshToken = Str::random(80);
-
-        Cache::put(
-            'mobile_refresh_' . hash(
-                'sha256',
-                $newRefreshToken
-            ),
-            $user->id,
-            now()->addDays(30)
-        );
-
-        return response()->json([
-            'success' => true,
-            'access_token' => $token->plainTextToken,
-            'refresh_token' => $newRefreshToken,
-            'token_type' => 'Bearer',
-            'expires_in' => 28800,
-        ]);
+        return $canal === 'web'
+            ? $this->completeWebLogin($user, $request, $challenge['remember'])
+            : $this->completeMobileLogin($user, $request);
     }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | DÉCONNEXION DE TOUS LES APPAREILS
-    |--------------------------------------------------------------------------
-    */
-
-    public function logoutAll(Request $request)
-    {
-        $user = $request->user();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Non authentifié',
-                401
-            );
-        }
-
-        // Révocation de toutes les sessions personnalisées.
-        $user->deconnecterToutesSessions(false);
-
-        // Révocation de tous les tokens Sanctum.
-        $user->revokeAllTokens();
-
-        // Invalidation du refresh token mobile.
-        Cache::forget(
-            'mobile_refresh_' . hash(
-                'sha256',
-                Cache::get('mobile_refresh_' . $user->id, '')
-            )
-        );
-
-        Cache::forget('mobile_refresh_' . $user->id);
-
-        Log::info('Déconnexion globale', [
-            'user_id' => $user->id,
-            'ip' => $request->ip(),
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Déconnexion globale réussie',
-        ]);
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | CHANGEMENT MOT DE PASSE
-    |--------------------------------------------------------------------------
-    */
-
-    public function changePassword(Request $request)
-    {
-        $request->validate([
-            'current_password' => 'required|string',
-            'new_password' => 'required|string|min:8|confirmed',
-        ]);
-
-        $user = $request->user();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Non authentifié',
-                401
-            );
-        }
-
-        if (!Hash::check(
-            $request->current_password,
-            $user->password_hash
-        )) {
-            return $this->reponseErreur(
-                'Mot de passe actuel incorrect',
-                400
-            );
-        }
-
-        if (Hash::check(
-            $request->new_password,
-            $user->password_hash
-        )) {
-            return $this->reponseErreur(
-                'Le nouveau mot de passe doit être différent',
-                400
-            );
-        }
-
-        $user->setMotDePasse($request->new_password);
-
-        Log::info('Mot de passe modifié', [
-            'user_id' => $user->id,
-            'ip' => $request->ip(),
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => 'Mot de passe modifié avec succès',
-        ]);
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | ACTIVATION 2FA EMAIL
-    |--------------------------------------------------------------------------
-    */
-
-    public function enableEmail2fa(Request $request)
-    {
-        $user = $request->user();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Non authentifié',
-                401
-            );
-        }
-
-        if ($user->two_factor_email_enabled) {
-            return $this->reponseErreur(
-                '2FA par email déjà activé',
-                400
-            );
-        }
-
-        $user->activer2FAEmail();
-
-        Log::info('2FA email activé', [
-            'user_id' => $user->id,
-            'ip' => $request->ip(),
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => '2FA par email activé avec succès',
-        ]);
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | DÉSACTIVATION 2FA EMAIL
-    |--------------------------------------------------------------------------
-    */
-
-    public function disableEmail2fa(Request $request)
-    {
-        $request->validate([
-            'email' => 'required|email',
-        ]);
-
-        $user = $request->user();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Non authentifié',
-                401
-            );
-        }
-
-        if (
-            strtolower(trim($user->email)) !==
-            strtolower(trim($request->email))
-        ) {
-            Log::warning(
-                'Tentative de désactivation 2FA avec email incorrect',
-                [
-                    'user_id' => $user->id,
-                    'ip' => $request->ip(),
-                ]
-            );
-
-            return $this->reponseErreur(
-                'L\'adresse email ne correspond pas à votre compte',
-                400
-            );
-        }
-
-        $user->desactiver2FAEmail();
-
-        Log::info('2FA email désactivé', [
-            'user_id' => $user->id,
-            'ip' => $request->ip(),
-        ]);
-
-        return response()->json([
-            'success' => true,
-            'message' => '2FA par email désactivé avec succès',
-        ]);
-    }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | DEMANDE CODE 2FA
-    |--------------------------------------------------------------------------
-    */
 
     public function requestEmail2faCode(Request $request)
     {
-        $request->validate([
-            'email' => 'required|email|exists:utilisateurs,email',
-        ]);
+        $request->validate(['challenge_token' => 'required|string|size:64']);
 
-        $user = Utilisateur::where(
-            'email',
-            $request->email
-        )->first();
+        [$user, $challenge] = $this->lireChallenge($request->challenge_token);
 
-        if (!$user->two_factor_email_enabled) {
-            return $this->reponseErreur(
-                '2FA par email non activé pour ce compte',
-                400
-            );
+        if (!$user || $challenge['type'] !== 'email') {
+            return $this->reponseErreur('Session de vérification expirée', 401);
         }
 
-        $sent = $user->genererEtEnvoyerCode2FAEmail();
-
-        if (!$sent) {
-            return $this->reponseErreur(
-                'Erreur lors de l\'envoi du code',
-                500
-            );
+        if (!$this->envoyerCode($user)) {
+            return $this->reponseErreur('Trop de codes demandés, patientez', 429);
         }
 
         return response()->json([
@@ -745,23 +155,275 @@ class AuthController extends Controller
         ]);
     }
 
+    private function completeWebLogin(Utilisateur $user, Request $request, bool $remember)
+    {
+        Auth::guard('web')->login($user, $remember);
+        $request->session()->regenerate();
+        $this->recordSuccessfulLogin($user, $request);
+        $user->load(['succursale', 'role.permissions', 'agentDsa']);
 
-    /*
-    |--------------------------------------------------------------------------
-    | STATUT 2FA
-    |--------------------------------------------------------------------------
-    */
+        return response()->json([
+            'success' => true,
+            'message' => 'Connexion réussie',
+            'user' => $this->formatUserResponse($user),
+            'permissions' => $this->getUserPermissions($user),
+        ]);
+    }
+
+    private function completeMobileLogin(Utilisateur $user, Request $request)
+    {
+        $this->recordSuccessfulLogin($user, $request);
+        $user->load(['succursale', 'role.permissions', 'agentDsa']);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Connexion mobile réussie',
+        ] + $this->emettreTokens($user, (string) Str::uuid()) + [
+            'user' => $this->formatUserResponse($user),
+            'permissions' => $this->getUserPermissions($user),
+        ]);
+    }
+
+    private function emettreTokens(Utilisateur $user, string $famille): array
+    {
+        $token = $user->createToken(
+            'mobile_auth:' . $famille,
+            $this->getUserPermissions($user),
+            now()->addHours(8)
+        );
+
+        $refresh = Str::random(80);
+
+        RefreshToken::create([
+            'utilisateur_id' => $user->id,
+            'famille' => $famille,
+            'token_hash' => hash('sha256', $refresh),
+            'expires_at' => now()->addDays(30),
+        ]);
+
+        return [
+            'access_token' => $token->plainTextToken,
+            'refresh_token' => $refresh,
+            'token_type' => 'Bearer',
+            'expires_in' => 28800,
+        ];
+    }
+
+    public function refreshToken(Request $request)
+    {
+        $request->validate(['refresh_token' => 'required|string|max:255']);
+
+        // La transaction renvoie null au lieu de lever une exception,
+        // pour que les révocations soient bien enregistrées.
+        $tokens = DB::transaction(function () use ($request) {
+            $ancien = RefreshToken::where('token_hash', hash('sha256', $request->refresh_token))
+                ->lockForUpdate()
+                ->first();
+
+            if (!$ancien || $ancien->revoked_at || $ancien->expires_at->isPast()) {
+                return null;
+            }
+
+            $user = Utilisateur::find($ancien->utilisateur_id);
+
+            // Réutilisation ou compte bloqué : toute la famille est révoquée.
+            if ($ancien->used_at || !$user || $this->checkAccountStatus($user)) {
+                RefreshToken::where('famille', $ancien->famille)->update(['revoked_at' => now()]);
+                $user?->tokens()->where('name', 'mobile_auth:' . $ancien->famille)->delete();
+
+                return null;
+            }
+
+            $ancien->update(['used_at' => now()]);
+            $user->tokens()->where('name', 'mobile_auth:' . $ancien->famille)->delete();
+            $user->load(['role.permissions']);
+
+            return $this->emettreTokens($user, $ancien->famille);
+        });
+
+        if (!$tokens) {
+            return $this->reponseErreur('Refresh token invalide ou expiré', 401);
+        }
+
+        return response()->json(['success' => true] + $tokens);
+    }
+
+    public function logout(Request $request)
+    {
+        $user = $request->user();
+        $token = $user?->currentAccessToken();
+
+        if ($token instanceof PersonalAccessToken) {
+            if (str_starts_with($token->name, 'mobile_auth:')) {
+                RefreshToken::where('famille', Str::after($token->name, ':'))
+                    ->update(['revoked_at' => now()]);
+            }
+            $user->deconnecter($request);
+            $token->delete();
+
+            return response()->json(['success' => true, 'message' => 'Déconnexion mobile réussie']);
+        }
+
+        $user?->deconnecter($request);
+        Auth::guard('web')->logout();
+
+        if ($request->hasSession()) {
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+        }
+
+        return response()->json(['success' => true, 'message' => 'Déconnexion Web réussie']);
+    }
+
+    public function logoutAll(Request $request)
+    {
+        $user = $request->user();
+        $user->revokeAllTokens();
+        $user->deconnecterToutesSessions(false);
+
+        Auth::guard('web')->logout();
+        if ($request->hasSession()) {
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+        }
+
+        return response()->json(['success' => true, 'message' => 'Déconnexion globale réussie']);
+    }
+
+    public function user(Request $request)
+    {
+        return $this->me($request);
+    }
+
+    public function me(Request $request)
+    {
+        $user = $request->user();
+        $user->load(['role.permissions', 'succursale', 'agentDsa']);
+
+        return response()->json([
+            'success' => true,
+            'user' => $this->formatUserResponse($user),
+            'permissions' => $this->getUserPermissions($user),
+            'roles' => [$user->role?->code],
+        ]);
+    }
+
+    public function changePassword(Request $request)
+    {
+        $request->validate([
+            'current_password' => 'required|string',
+            'new_password' => ['required', 'confirmed', 'different:current_password', $this->regleMotDePasse()],
+        ]);
+
+        $user = $request->user();
+
+        if (!Hash::check($request->current_password, $user->password_hash)) {
+            return $this->reponseErreur('Mot de passe actuel incorrect', 400);
+        }
+
+        $user->setMotDePasse($request->new_password);
+
+        $token = $user->currentAccessToken();
+        $courant = $token instanceof PersonalAccessToken ? $token : null;
+
+        $user->tokens()->when($courant, fn ($q) => $q->where('id', '!=', $courant->id))->delete();
+        RefreshToken::where('utilisateur_id', $user->id)
+            ->when($courant, fn ($q) => $q->where('famille', '!=', Str::after($courant->name, ':')))
+            ->update(['revoked_at' => now()]);
+        $user->deconnecterToutesSessions(true);
+
+        return response()->json(['success' => true, 'message' => 'Mot de passe modifié avec succès']);
+    }
+
+    public function forgotPassword(Request $request)
+    {
+        $request->validate(['email' => 'required|email']);
+
+        $user = Utilisateur::where('email', $request->email)->first();
+
+        if ($user && $user->statut === 'ACTIF') {
+            $token = Str::random(64);
+            Cache::put('password_reset_' . $user->id, hash('sha256', $token), now()->addMinutes(30));
+            $lien = config('security.reset_url') . '?' . http_build_query([
+                'token' => $token,
+                'email' => $user->email,
+            ]);
+
+            dispatch(function () use ($user, $lien) {
+                Mail::raw(
+                    "Réinitialisez votre mot de passe (valable 30 minutes) : {$lien}",
+                    fn ($m) => $m->to($user->email)->subject('Réinitialisation du mot de passe')
+                );
+            })->afterResponse();
+        }
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Si ce compte existe, un email a été envoyé',
+        ]);
+    }
+
+    public function verifyResetToken(Request $request)
+    {
+        $request->validate(['email' => 'required|email', 'token' => 'required|string']);
+
+        $valide = $this->utilisateurDuReset($request->email, $request->token) !== null;
+
+        return response()->json(['valid' => $valide], $valide ? 200 : 400);
+    }
+
+    public function resetPassword(Request $request)
+    {
+        $request->validate([
+            'email' => 'required|email',
+            'token' => 'required|string',
+            'password' => ['required', 'confirmed', $this->regleMotDePasse()],
+        ]);
+
+        $user = $this->utilisateurDuReset($request->email, $request->token);
+
+        if (!$user || !Cache::pull('password_reset_' . $user->id)) {
+            return $this->reponseErreur('Lien invalide ou expiré', 400);
+        }
+
+        $user->setMotDePasse($request->password);
+        $user->revokeAllTokens();
+        $user->deconnecterToutesSessions(false);
+
+        return response()->json(['success' => true, 'message' => 'Mot de passe réinitialisé']);
+    }
+
+    public function enableEmail2fa(Request $request)
+    {
+        $user = $request->user();
+
+        if ($user->two_factor_email_enabled) {
+            return $this->reponseErreur('2FA par email déjà activé', 400);
+        }
+
+        $user->activer2FAEmail();
+
+        return response()->json(['success' => true, 'message' => '2FA par email activé avec succès']);
+    }
+
+    public function disableEmail2fa(Request $request)
+    {
+        $request->validate(['mot_de_passe' => 'required|string']);
+
+        $user = $request->user();
+
+        if (!Hash::check($request->mot_de_passe, $user->password_hash)) {
+            return $this->reponseErreur('Mot de passe incorrect', 400);
+        }
+
+        $user->desactiver2FAEmail();
+
+        return response()->json(['success' => true, 'message' => '2FA par email désactivé avec succès']);
+    }
 
     public function getEmail2faStatus(Request $request)
     {
         $user = $request->user();
-
-        if (!$user) {
-            return $this->reponseErreur(
-                'Non authentifié',
-                401
-            );
-        }
 
         return response()->json([
             'success' => true,
@@ -772,156 +434,145 @@ class AuthController extends Controller
         ]);
     }
 
-
-    /*
-    |--------------------------------------------------------------------------
-    | VÉRIFICATION TOKEN RÉINITIALISATION MOT DE PASSE
-    |--------------------------------------------------------------------------
-    */
-
-    public function verifyResetToken(Request $request)
+    private function findUser(string $identifiant): ?Utilisateur
     {
-        $request->validate([
-            'email' => 'required|email|exists:utilisateurs,email',
-            'token' => 'required|string',
-        ]);
-
-        $user = Utilisateur::where(
-            'email',
-            $request->email
-        )->first();
-
-        $cachedToken = Cache::get(
-            'password_reset_' . $user->id
-        );
-
-        if (
-            !$cachedToken ||
-            !hash_equals($cachedToken, $request->token)
-        ) {
-            return response()->json([
-                'valid' => false,
-            ], 400);
-        }
-
-        return response()->json([
-            'valid' => true,
-        ]);
+        return Utilisateur::where('nom_utilisateur', $identifiant)
+            ->orWhere('email', $identifiant)
+            ->first();
     }
 
-
-    /*
-    |--------------------------------------------------------------------------
-    | MÉTHODES PRIVÉES : AUTHENTIFICATION
-    |--------------------------------------------------------------------------
-    */
-
-    private function findUser(string $identifier): ?Utilisateur
+    private function utilisateurDuReset(string $email, string $token): ?Utilisateur
     {
-        return Utilisateur::where(
-            'nom_utilisateur',
-            $identifier
-        )->orWhere(
-            'email',
-            $identifier
-        )->first();
+        $user = Utilisateur::where('email', $email)->first();
+        $hash = $user ? Cache::get('password_reset_' . $user->id) : null;
+
+        return $hash && hash_equals($hash, hash('sha256', $token)) ? $user : null;
     }
 
-
-    private function incrementFailedAttempts(?Utilisateur $user): void
+    private function regleMotDePasse(): Password
     {
-        if ($user) {
-            $user->incrementerTentatives();
-        }
+        return Password::min(12)->mixedCase()->numbers()->symbols();
     }
-
 
     private function checkAccountStatus(Utilisateur $user)
     {
         if ($user->compte_verrouille) {
-            return $this->reponseErreur(
-                'Compte verrouillé',
-                403
-            );
+            return $this->reponseErreur('Compte verrouillé', 403);
         }
 
         if ($user->statut !== 'ACTIF') {
-            return $this->reponseErreur(
-                'Compte désactivé',
-                403
-            );
+            return $this->reponseErreur('Compte désactivé', 403);
+        }
+
+        if (config('security.enforce_password_expiry') && $user->date_expiration_mdp?->isPast()) {
+            return $this->reponseErreur('Mot de passe expiré, veuillez le réinitialiser', 403);
         }
 
         return null;
     }
 
-
-    private function twoFactorRequired(Utilisateur $user)
+    private function typeDeuxFacteurs(Utilisateur $user): ?string
     {
+        if ($user->two_factor_authentification) {
+            return 'totp';
+        }
+
+        return $user->two_factor_email_enabled ? 'email' : null;
+    }
+
+    private function verifierSecondFacteur(Utilisateur $user, string $type, string $code): bool
+    {
+        $cle = '2fa_echecs:' . $user->id;
+
+        if (RateLimiter::tooManyAttempts($cle, 5)) {
+            return false;
+        }
+
+        $valide = $type === 'totp'
+            ? (strlen($code) === 6 ? $user->verifier2FA($code) : $user->verifierCodeRecuperation($code))
+            : $user->verifierCode2FAEmail($code);
+
+        if ($valide) {
+            RateLimiter::clear($cle);
+
+            return true;
+        }
+
+        RateLimiter::hit($cle, 900);
+
+        if (RateLimiter::tooManyAttempts($cle, 5)) {
+            Cache::forget('2fa_email_' . $user->id);
+        }
+
+        return false;
+    }
+
+    private function envoyerCode(Utilisateur $user): bool
+    {
+        return (bool) RateLimiter::attempt(
+            '2fa_envoi:' . $user->id,
+            3,
+            fn () => $user->genererEtEnvoyerCode2FAEmail(),
+            600
+        );
+    }
+
+    private function cleChallenge(string $token): string
+    {
+        return 'auth_challenge_' . hash('sha256', $token);
+    }
+
+    private function lireChallenge(string $token): array
+    {
+        $challenge = Cache::get($this->cleChallenge($token));
+        $user = $challenge ? Utilisateur::find($challenge['user_id']) : null;
+
+        // Invalide si le mot de passe a changé depuis l'émission.
+        if (!$user || !hash_equals($challenge['empreinte'], hash('sha256', $user->password_hash))) {
+            return [null, null];
+        }
+
+        return [$user, $challenge];
+    }
+
+    private function twoFactorRequired(Utilisateur $user, string $type, string $canal, Request $request)
+    {
+        $token = Str::random(64);
+
+        Cache::put($this->cleChallenge($token), [
+            'user_id' => $user->id,
+            'canal' => $canal,
+            'type' => $type,
+            'remember' => $request->boolean('remember'),
+            'empreinte' => hash('sha256', $user->password_hash),
+        ], now()->addMinutes(10));
+
         return response()->json([
             'success' => false,
             'requires_2fa' => true,
-            'type' => 'email',
+            'type' => $type,
+            'challenge_token' => $token,
             'message' => 'Un code de vérification est requis',
-            'user_id' => $user->id,
             'email_masque' => $this->masquerEmail($user->email),
         ]);
     }
 
-
-    private function recordSuccessfulLogin(
-        Utilisateur $user,
-        Request $request
-    ): void {
+    private function recordSuccessfulLogin(Utilisateur $user, Request $request): void
+    {
         $user->resetTentatives();
         $user->enregistrerConnexion($request);
     }
 
-
-    /*
-    |--------------------------------------------------------------------------
-    | PERMISSIONS
-    |--------------------------------------------------------------------------
-    */
-
     private function getUserPermissions(Utilisateur $user): array
     {
-        if (method_exists($user, 'getAllPermissions')) {
-            return $user->getAllPermissions()
-                ->pluck('name')
-                ->toArray();
-        }
-
-        if (method_exists(
-            $user,
-            'getPermissionsListeAttribute'
-        )) {
-            return $user->permissions_liste->toArray();
-        }
-
-        if (
-            $user->role &&
-            method_exists($user->role, 'permissions')
-        ) {
-            return $user->role->permissions
-                ->pluck('permission_code')
-                ->toArray();
-        }
-
-        return [];
+        return $user->role?->permissions->pluck('permission_code')->toArray() ?? [];
     }
-
-
-    /*
-    |--------------------------------------------------------------------------
-    | FORMATAGE UTILISATEUR
-    |--------------------------------------------------------------------------
-    */
 
     private function formatUserResponse(Utilisateur $user): array
     {
         return [
             'id' => $user->id,
+            'agent_dsa_id' => $user->agentDsa?->id,
             'matricule' => $user->matricule,
             'nom_complet' => $user->nom_complet,
             'email' => $user->email,
@@ -930,94 +581,40 @@ class AuthController extends Controller
             'statut' => $user->statut,
             'compte_verrouille' => $user->compte_verrouille,
             'tentatives_echec' => $user->tentatives_echec,
-
-            'date_derniere_connexion' =>
-                $user->date_derniere_connexion?->toISOString(),
-
+            'date_derniere_connexion' => $user->date_derniere_connexion?->toISOString(),
             'created_at' => $user->created_at?->toISOString(),
             'updated_at' => $user->updated_at?->toISOString(),
-
-            'two_factor_authentification' =>
-                $user->two_factor_authentification,
-
-            'two_factor_email_enabled' =>
-                $user->two_factor_email_enabled,
-
-            'two_factor_confirmed_at' =>
-                $user->two_factor_confirmed_at?->toISOString(),
-
+            'two_factor_authentification' => $user->two_factor_authentification,
+            'two_factor_email_enabled' => $user->two_factor_email_enabled,
+            'two_factor_confirmed_at' => $user->two_factor_confirmed_at?->toISOString(),
             'role' => $user->role ? [
                 'id' => $user->role->id,
                 'code' => $user->role->code,
                 'nom_role' => $user->role->nom_role,
-                'niveau_acces' =>
-                    $user->role->niveau_acces ?? 0,
+                'niveau_acces' => $user->role->niveau_acces ?? 0,
             ] : null,
-
-            'succursale' => $user->succursale ? [
-                'id' => $user->succursale->id,
-                'code' => $user->succursale->code,
-                'nom' => $user->succursale->nom,
-                'type' => $user->succursale->type,
-                'ville' => $user->succursale->ville,
-                'province' => $user->succursale->province,
-                'telephone' => $user->succursale->telephone,
-                'email' => $user->succursale->email,
-                'adresse' => $user->succursale->adresse,
-            ] : null,
-
+            'succursale' => $user->succursale?->only([
+                'id', 'code', 'nom', 'type', 'ville', 'province', 'telephone', 'email', 'adresse',
+            ]),
             'initiales' => $user->initiales,
             'est_actif' => $user->est_actif,
             'est_en_ligne' => $user->est_en_ligne,
-
-            'derniere_activite' =>
-                $user->derniere_activite?->toISOString(),
-
-            'photo_profil' => $user->photo_profil
-                ? asset('storage/' . $user->photo_profil)
-                : null,
-
+            'derniere_activite' => $user->derniere_activite?->toISOString(),
+            'photo_profil' => $user->photo_profil ? asset('storage/' . $user->photo_profil) : null,
             'preferences' => $user->preferences,
-
-            'permissions' =>
-                $user->permissions_liste->toArray(),
+            'permissions' => $this->getUserPermissions($user),
         ];
     }
 
-
-    /*
-    |--------------------------------------------------------------------------
-    | MASQUAGE EMAIL
-    |--------------------------------------------------------------------------
-    */
-
     private function masquerEmail(string $email): string
     {
-        $parts = explode('@', $email);
+        [$nom, $domaine] = array_pad(explode('@', $email, 2), 2, '');
 
-        $name = $parts[0];
-        $domain = $parts[1] ?? '';
-
-        $maskedName = substr($name, 0, 2) .
-            str_repeat('*', max(0, strlen($name) - 2));
-
-        return $maskedName . '@' . $domain;
+        return substr($nom, 0, 2) . str_repeat('*', max(0, strlen($nom) - 2)) . '@' . $domaine;
     }
 
-
-    /*
-    |--------------------------------------------------------------------------
-    | RÉPONSE ERREUR
-    |--------------------------------------------------------------------------
-    */
-
-    private function reponseErreur(
-        string $message,
-        int $code = 400
-    ) {
-        return response()->json([
-            'success' => false,
-            'error' => $message,
-        ], $code);
+    private function reponseErreur(string $message, int $code = 400)
+    {
+        return response()->json(['success' => false, 'error' => $message], $code);
     }
 }

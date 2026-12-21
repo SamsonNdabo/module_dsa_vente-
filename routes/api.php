@@ -62,16 +62,34 @@ Route::prefix('auth')->group(function () {
 // ============================================================
 // ROUTES PROTEGEES - AUTH UNIQUEMENT
 // ============================================================
-Route::middleware('auth:sanctum')->prefix('auth')->group(function () {
-    Route::post('logout',  [AuthController::class, 'logout']);
-    Route::get('me',       [AuthController::class, 'me']);
-    Route::post('refresh', [AuthController::class, 'refresh']);
-});
+Route::prefix('auth')->group(function () {
+    Route::middleware('throttle:login')->group(function () {
+        Route::post('login', [AuthController::class, 'login'])->name('login');
+        Route::post('login/mobile', [AuthController::class, 'loginMobile']);
+    });
+    Route::middleware('throttle:2fa')->group(function () {
+        Route::post('request-email-code', [AuthController::class, 'requestEmail2faCode']);
+        Route::post('verify-email-code', [AuthController::class, 'verifyEmail2faCode']);
+        Route::post('verify-email-code/mobile', [AuthController::class, 'verifyMobileEmail2faCode']);
+    });
+    Route::middleware('throttle:password')->group(function () {
+        Route::post('forgot-password', [AuthController::class, 'forgotPassword']);
+        Route::post('reset-password', [AuthController::class, 'resetPassword']);
+        Route::post('verify-reset-token', [AuthController::class, 'verifyResetToken']);
+    });
+    Route::post('refresh', [AuthController::class, 'refreshToken'])->middleware('throttle:refresh');
 
-Route::middleware('auth:sanctum')->prefix('utilisateurs')->group(function () {
-    Route::get('/',       [UtilisateurController::class, 'index']);
-    Route::get('/agents', [UtilisateurController::class, 'agents']);
-    Route::get('/{id}',   [UtilisateurController::class, 'show']);
+    Route::middleware('auth:sanctum')->group(function () {
+        Route::post('logout', [AuthController::class, 'logout']);
+        Route::post('logout-all', [AuthController::class, 'logoutAll']);
+        Route::get('me', [AuthController::class, 'me']);
+        Route::get('2fa-email-status', [AuthController::class, 'getEmail2faStatus']);
+        Route::middleware('throttle:sensitive')->group(function () {
+            Route::post('change-password', [AuthController::class, 'changePassword']);
+            Route::post('enable-email-2fa', [AuthController::class, 'enableEmail2fa']);
+            Route::post('disable-email-2fa', [AuthController::class, 'disableEmail2fa']);
+        });
+    });
 });
 // // routes/api.php
 // Route::middleware(['auth:sanctum'])->prefix('dsa/dashboard')->group(function () {
@@ -154,8 +172,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/{compte}',             [CompteEpargneController::class, 'show']);
         Route::get('/{compte}/transactions',[CompteEpargneController::class, 'transactions']);
 
-        Route::post('/{compte}/cloturer',   [CompteEpargneController::class, 'cloturer'])
-            ->middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE');
+        Route::post('/{compte}/cloturer',   [CompteEpargneController::class, 'cloturer']);
+            //->middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE');
     });
 
     // ---------- ÉPARGNE : TRANSACTIONS ----------
@@ -166,11 +184,11 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/compte/{compte}/depot',  [TransactionEpargneController::class, 'depot']);
         Route::post('/compte/{compte}/retrait',[TransactionEpargneController::class, 'retrait']);
 
-        Route::post('/{transaction}/confirmer',[TransactionEpargneController::class, 'confirmer'])
-            ->middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE');
+        Route::post('/{transaction}/confirmer',[TransactionEpargneController::class, 'confirmer']);
+            //->middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE');
 
-        Route::post('/{transaction}/rejeter',  [TransactionEpargneController::class, 'rejeter'])
-            ->middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE');
+        Route::post('/{transaction}/rejeter',  [TransactionEpargneController::class, 'rejeter']);
+            //->middleware('role:SUPERVISEUR,SUPER_ADMIN,ADMIN_SYSTEME,CHEF_AGENCE');
     });
 
     // ---------- ÉPARGNE : PARAMÈTRES ----------
@@ -426,21 +444,30 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::post('/{id}/transition', [DemandeController::class, 'transitionner'])->whereNumber('id');
     });
 
-    Route::middleware('auth:sanctum')->prefix('dsa/activations-sim')->group(function () {
+   Route::middleware('auth:sanctum')->prefix('dsa/activations-sim')->group(function () {
         Route::get('/',     [ActivationSimController::class, 'index']);
         Route::get('/stats',[ActivationSimController::class, 'stats']);
+    
+        // Facture (existant)
         Route::get('cartes-a-renseigner/{facture_id}',  [ActivationSimController::class, 'cartesARenseigner'])
-            ->whereNumber('facture_id');        
-        Route::post('/',    [ActivationSimController::class, 'store']);        
-        Route::post('/activer', [ActivationSimController::class, 'activer']);  
+            ->whereNumber('facture_id');
+        Route::post('renseigner/{facture_id}',          [ActivationSimController::class, 'renseignerCartes'])
+            ->whereNumber('facture_id');
+    
+        // ✅ Commande (nouveau)
+        Route::get('cartes-a-renseigner/commande/{commande_id}',  [ActivationSimController::class, 'cartesARenseignerCommande'])
+            ->whereNumber('commande_id');
+        Route::post('renseigner/commande/{commande_id}',          [ActivationSimController::class, 'renseignerCartesCommande'])
+            ->whereNumber('commande_id');
+    
+        Route::post('/',       [ActivationSimController::class, 'store']);
+        Route::post('/activer',[ActivationSimController::class, 'activer']);
     
         Route::get('/{id}',           [ActivationSimController::class, 'show'])->whereNumber('id');
         Route::post('/{id}/statut',   [ActivationSimController::class, 'changerStatut'])->whereNumber('id');
         Route::post('/{id}/preuve',   [ActivationSimController::class, 'joindrePreuve'])->whereNumber('id');
         Route::get('/{id}/preuve',    [ActivationSimController::class, 'telechargerPreuve'])->whereNumber('id');
         Route::delete('/{id}',        [ActivationSimController::class, 'destroy'])->whereNumber('id');
-        Route::post('renseigner/{facture_id}',          [ActivationSimController::class, 'renseignerCartes'])
-            ->whereNumber('facture_id');
     });
     
     Route::middleware('auth:sanctum')->prefix('dsa')->group(function () {

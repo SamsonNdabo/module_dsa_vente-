@@ -7,6 +7,7 @@ use App\Http\Controllers\Controller;
 use App\Http\Controllers\Dsa\Concerns\ExigePermission;
 use App\Services\Client_Kyc\ImportClientDsaService;
 use Illuminate\Http\Request;
+use PhpOffice\PhpSpreadsheet\Cell\Coordinate;
 use PhpOffice\PhpSpreadsheet\Spreadsheet;
 use PhpOffice\PhpSpreadsheet\Writer\Xlsx;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -19,7 +20,6 @@ class ImportClientDsaController extends Controller
 
     /**
      * POST /api/dsa/clients/import
-     * multipart/form-data — champ `fichier` (xlsx, xls, csv — max 10 Mo)
      */
     public function importer(Request $request)
     {
@@ -66,8 +66,9 @@ class ImportClientDsaController extends Controller
         ];
 
         foreach ($colonnes as $i => $col) {
-            $sheet->setCellValueByColumnAndRow($i + 1, 1, $col);
-            $sheet->getColumnDimensionByColumn($i + 1)->setAutoSize(true);
+            $colLetter = Coordinate::stringFromColumnIndex($i + 1); // A, B, C...
+            $sheet->setCellValue($colLetter . '1', $col);
+            $sheet->getColumnDimension($colLetter)->setAutoSize(true);
         }
 
         // ─── Ligne d'exemple : est_pret = 1 → client AVEC prêt bancaire
@@ -83,7 +84,8 @@ class ImportClientDsaController extends Controller
         ];
 
         foreach ($exemple as $i => $val) {
-            $sheet->setCellValueByColumnAndRow($i + 1, 2, $val);
+            $colLetter = Coordinate::stringFromColumnIndex($i + 1);
+            $sheet->setCellValue($colLetter . '2', $val);
         }
 
         // ─── Légende

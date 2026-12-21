@@ -2,6 +2,7 @@
 
 return [
     App\Providers\AppServiceProvider::class,
-    Spatie\Activitylog\ActivitylogServiceProvider::class,
+    App\Providers\ObserverServiceProvider::class,
     SimpleSoftwareIO\QrCode\QrCodeServiceProvider::class,
+    Spatie\Activitylog\ActivitylogServiceProvider::class,
 ];

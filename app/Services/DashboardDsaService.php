@@ -8,7 +8,7 @@ use App\Models\CommandeClient;
 use App\Models\CommandeOccurrence;
 use App\Models\CommissionDsa\CommissionStarehe;
 use App\Models\Campagne\CampagneOperation;
-use App\Models\EpargneTransaction;
+use App\Models\Transaction\TransactionEpargne;
 use App\Models\Livraison;
 use App\Models\PlainteSuggestion;
 use App\Models\Produit;
@@ -274,18 +274,18 @@ class DashboardDsaService
     public function blocEpargne(int $agentId, Carbon $debut, Carbon $fin): array
     {
         try {
-            $base = EpargneTransaction::where('agent_dsa_id', $agentId)
-                ->whereBetween('created_at', [$debut, $fin]);
-
-            $depots   = (float) (clone $base)->where('type', 'DEPOT')->where('statut', 'CONFIRMEE')->sum('montant');
-            $retraits = (float) (clone $base)->where('type', 'RETRAIT')->where('statut', 'CONFIRMEE')->sum('montant');
-
+            $base = TransactionEpargne::where('agent_dsa_id', $agentId)
+                ->whereBetween('date_operation', [$debut, $fin]);
+    
+            $depots   = (float) (clone $base)->where('type_operation', 'DEPOT')->where('statut', 'CONFIRMEE')->sum('montant');
+            $retraits = (float) (clone $base)->where('type_operation', 'RETRAIT')->where('statut', 'CONFIRMEE')->sum('montant');
+    
             return [
-                'total_depots'    => round($depots, 2),
-                'total_retraits'  => round($retraits, 2),
-                'solde_net'       => round($depots - $retraits, 2),
-                'nb_depots'       => (clone $base)->where('type', 'DEPOT')->count(),
-                'nb_retraits'     => (clone $base)->where('type', 'RETRAIT')->count(),
+                'total_depots'      => round($depots, 2),
+                'total_retraits'    => round($retraits, 2),
+                'solde_net'         => round($depots - $retraits, 2),
+                'nb_depots'         => (clone $base)->where('type_operation', 'DEPOT')->count(),
+                'nb_retraits'       => (clone $base)->where('type_operation', 'RETRAIT')->count(),
                 'par_mode_paiement' => (clone $base)
                     ->select('mode_paiement', DB::raw('SUM(montant) as m'))
                     ->where('statut', 'CONFIRMEE')
@@ -293,9 +293,17 @@ class DashboardDsaService
                     ->pluck('m', 'mode_paiement')
                     ->toArray(),
             ];
-        } catch (\Throwable) {
-            return ['total_depots' => 0, 'total_retraits' => 0, 'solde_net' => 0,
-                    'nb_depots' => 0, 'nb_retraits' => 0, 'par_mode_paiement' => []];
+        } catch (\Throwable $e) {
+            report($e);
+    
+            return [
+                'total_depots'      => 0,
+                'total_retraits'    => 0,
+                'solde_net'         => 0,
+                'nb_depots'         => 0,
+                'nb_retraits'       => 0,
+                'par_mode_paiement' => [],
+            ];
         }
     }
 

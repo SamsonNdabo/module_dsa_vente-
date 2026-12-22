@@ -3,7 +3,7 @@
 namespace App\Http\Controllers\Epargne;
 
 use App\Http\Controllers\Controller;
-use App\Models\{CompteEpargne, TransactionEpargne, ProduitEpargne};
+use App\Models\{Epargne\CompteEpargne, Transaction\TransactionEpargne, Epargne\ProduitEpargne};
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 

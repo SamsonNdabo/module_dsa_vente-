@@ -3,7 +3,7 @@
 namespace App\Models;
 
 use App\Mail\TwoFactorCodeMail;
-use App\Models\AgentDsa\AgentDsa;
+use App\Models\AgentDsa;
 use App\Traits\Auditable;
 use App\Traits\HasRole;
 use Illuminate\Database\Eloquent\Factories\HasFactory;

@@ -3,7 +3,7 @@
 namespace App\Http\Controllers\Visite;
 
 use App\Http\Controllers\Controller;
-use App\Models\Visite;
+use App\Models\Visite\Visite;
 use App\Services\VisiteService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
